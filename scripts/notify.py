@@ -130,6 +130,36 @@ def _post_wework(webhook: str, payload: dict) -> bool:
         return False
 
 
+_WEWORK_MSG_FORMATS = ("markdown", "markdown_v2", "text")
+_warned_msg_formats: set = set()
+
+
+def _msg_format() -> str:
+    """读取 WEWORK_MSG_FORMAT，默认 markdown（旧版企微 Markdown，与此前行为一致）。
+
+    - markdown     旧版企业微信 Markdown（含 <font color>），仅企业微信内可渲染，微信里看不到
+    - markdown_v2  标准 Markdown，微信里可直接查看（微信客户端需较新版本）
+    - text         纯文本，微信与企业微信均可查看
+    取值无效时打印一次警告并按 markdown 处理。
+    """
+    raw = os.getenv("WEWORK_MSG_FORMAT", "markdown").strip().strip('"').strip("'").lower() or "markdown"
+    if raw in _WEWORK_MSG_FORMATS:
+        return raw
+    if raw not in _warned_msg_formats:
+        _warned_msg_formats.add(raw)
+        logging.warning("WEWORK_MSG_FORMAT=%s 无效（支持 markdown / markdown_v2 / text），已按 markdown 处理", raw)
+    return "markdown"
+
+
+def _wework_payload(fmt: str, *, markdown: str, markdown_v2: str, text: str) -> dict:
+    """按 WEWORK_MSG_FORMAT 选择对应内容，组装企业微信消息体。"""
+    if fmt == "text":
+        return {"msgtype": "text", "text": {"content": text}}
+    if fmt == "markdown_v2":
+        return {"msgtype": "markdown_v2", "markdown_v2": {"content": markdown_v2}}
+    return {"msgtype": "markdown", "markdown": {"content": markdown}}
+
+
 def _push_timeout() -> int:
     """统一 HTTP 推送超时，避免各渠道硬编码不一致。"""
     try:
@@ -243,7 +273,24 @@ class WeworkNotify(typ.NamedTuple):
             f"> 提醒阈值：{threshold} 元\n"
             "请及时登录国网 APP 或网站充值。"
         )
-        payload = {"msgtype": "markdown", "markdown": {"content": content}}
+        name = user_name or user_id
+        content_v2 = (
+            "## 📌 电费余额不足提醒\n"
+            f"- **户名**：{name}\n"
+            f"- **户号**：{user_id}\n"
+            f"- **当前余额**：{balance} 元\n"
+            f"- **提醒阈值**：{threshold} 元\n\n"
+            "请及时登录国网 APP 或网站充值。"
+        )
+        content_text = (
+            "电费余额不足提醒\n"
+            f"户名：{name}\n"
+            f"户号：{user_id}\n"
+            f"当前余额：{balance} 元\n"
+            f"提醒阈值：{threshold} 元\n"
+            "请及时登录国网 APP 或网站充值。"
+        )
+        payload = _wework_payload(_msg_format(), markdown=content, markdown_v2=content_v2, text=content_text)
         ok = _post_wework(webhook, payload)
         if ok:
             logging.info("已发送企业微信余额提醒: %s 余额=%s", label, balance)
@@ -426,15 +473,68 @@ def _iter_summary_lines(records: list, *, rich: bool) -> list[str]:
     return lines
 
 
+def _summary_lines_markdown_v2(records: list) -> list[str]:
+    """同步汇总正文（企微 markdown_v2）：标准 Markdown，不用 <font>，改用粗体与 emoji 标注。"""
+    now = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    dash = "—"
+    lines = [
+        "## 📌 国家电网数据同步完成",
+        f"- **同步时间**：{now}",
+        f"- **成功户号**：{len(records)} 个",
+        "",
+    ]
+    for item in records:
+        user_id = item.get("user_id", "")
+        user_name = item.get("user_name") or user_id
+        balance = item.get("balance")
+        balance_text = f"¥{balance}" if balance is not None else dash
+        balance_warn = balance is not None and balance < _balance_threshold()
+        lines.append(f"### ⚡ {user_name}")
+        lines.append(f"- **户号**：{user_id}")
+        # ⚠️ 即 ⚠️
+        balance_line = f"**{balance_text}** ⚠️ 余额不足" if balance_warn else balance_text
+        lines.append(f"- **余额**：{balance_line}")
+        if item.get("last_daily_date") and item.get("last_daily_usage") is not None:
+            lines.append(f"- **最近用电**：{item['last_daily_usage']} kWh （{item['last_daily_date']}）")
+        if item.get("month_usage") is not None or item.get("month_charge") is not None:
+            period = item.get("last_month_period") or "上月"
+            lines.append(
+                f"- **上月**（{period}）：{item.get('month_usage', dash)} kWh"
+                f" / {item.get('month_charge', dash)} 元"
+            )
+        tou_data = item.get("tou_data") or {}
+        current = _sum_current_month_tou(tou_data)
+        if current.get("usage") is not None:
+            month_label = _current_month_prefix()
+            charge = _resolve_current_month_charge(tou_data)
+            charge_part = f" / {charge} 元" if charge is not None else ""
+            lines.append(f"- **当月累计**（{month_label}）：{current['usage']} kWh{charge_part}")
+            tou_text = _format_tou_detail(current)
+            if tou_text:
+                lines.append(f"- **分时**：{tou_text} kWh")
+        if item.get("yearly_usage") is not None or item.get("yearly_charge") is not None:
+            lines.append(
+                f"- **年度**：{item.get('yearly_usage', dash)} kWh"
+                f" / {item.get('yearly_charge', dash)} 元"
+            )
+        enhanced = item.get("enhanced_balance") or {}
+        if enhanced.get("amount_due") is not None:
+            lines.append(f"- **应交金额**：{enhanced['amount_due']} 元")
+        lines.append("")
+    return lines
+
+
 class WeworkSummaryNotify(typ.NamedTuple):
-    """企业微信推送户号数据汇总（拉取成功后）。"""
+    """企业微信推送户号数据汇总（拉取成功后）；消息格式由 WEWORK_MSG_FORMAT 决定。"""
 
     def __call__(self, records: list) -> bool:
         webhook = os.getenv("WEWORK_WEBHOOK_URL", "").strip()
         if not webhook or not records:
             return False
         content = "\n".join(_iter_summary_lines(records, rich=True)).strip()
-        payload = {"msgtype": "markdown", "markdown": {"content": content}}
+        content_v2 = "\n".join(_summary_lines_markdown_v2(records)).strip()
+        content_text = "国家电网数据同步完成\n" + "\n".join(_iter_summary_lines(records, rich=False)).strip()
+        payload = _wework_payload(_msg_format(), markdown=content, markdown_v2=content_v2, text=content_text)
         ok = _post_wework(webhook, payload)
         if ok:
             logging.info("已发送企业微信数据汇总，共 %s 个户号", len(records))
@@ -533,7 +633,7 @@ def _ensure_env_loaded() -> None:
 
 
 def _push_wework_login_text(webhook: str, reason: str, tip: str = "") -> bool:
-    """企微 markdown 登录提醒；tip 可补充「正在获取二维码 / 取图失败」等说明。"""
+    """企微登录提醒（格式由 WEWORK_MSG_FORMAT 决定）；tip 可补充「正在获取二维码 / 取图失败」等说明。"""
     scene = reason.strip() or "扫码登录"
     extra = f"\n> {tip}" if tip else ""
     content = (
@@ -542,7 +642,20 @@ def _push_wework_login_text(webhook: str, reason: str, tip: str = "") -> bool:
         "> 请使用 **国网 App** 扫描二维码完成登录"
         f"{extra}"
     )
-    return _post_wework(webhook, {"msgtype": "markdown", "markdown": {"content": content}})
+    content_v2 = (
+        "## 📌 国家电网登录提醒\n"
+        f"- **场景**：{scene}\n"
+        "- 请使用 **国网 App** 扫描二维码完成登录"
+        + (f"\n- {tip}" if tip else "")
+    )
+    content_text = (
+        "国家电网登录提醒\n"
+        f"场景：{scene}\n"
+        "请使用国网 App 扫描二维码完成登录"
+        + (f"\n{tip}" if tip else "")
+    )
+    payload = _wework_payload(_msg_format(), markdown=content, markdown_v2=content_v2, text=content_text)
+    return _post_wework(webhook, payload)
 
 
 def _format_fail_alert_plain(payload: dict) -> tuple[str, str]:
@@ -598,7 +711,22 @@ def push_fetch_fail_alert(payload: dict) -> bool:
             f"{reason_lines}\n"
             "> 请检查验证码/登录、容器日志或 Web 控制台后手动同步"
         )
-        if _post_wework(webhook, {"msgtype": "markdown", "markdown": {"content": content}}):
+        reason_lines_v2 = "\n".join(f"  - {r}" for r in reasons[:5]) or f"  - {last_error}"
+        content_v2 = (
+            "## ⚠️ 国家电网同步失败告警\n"
+            f"- **连续失败**：{streak} 天未成功（阈值 {threshold} 天）\n"
+            f"- **最近成功**：{last_ok_line}\n"
+            f"- **最近错误**：{last_error}\n"
+            "- **近期失败原因**：\n"
+            f"{reason_lines_v2}\n\n"
+            "请检查验证码/登录、容器日志或 Web 控制台后手动同步"
+        )
+        plain_title, plain_body = _format_fail_alert_plain(payload)
+        content_text = f"{plain_title}\n{plain_body}"
+        wework_payload = _wework_payload(
+            _msg_format(), markdown=content, markdown_v2=content_v2, text=content_text
+        )
+        if _post_wework(webhook, wework_payload):
             logging.info("已推送抓取失败告警到企业微信（连续 %s 天）", streak)
             ok = True
 
