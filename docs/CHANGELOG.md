@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-11-30
+
+### 新增
+- **`WEWORK_MSG_FORMAT`**：企业微信消息格式，`markdown`（默认，行为不变）/ `markdown_v2`（标准 Markdown，个人微信可直接查看）/ `text`（纯文本），详见 [企业微信配置](WEWORK.md)
+
+### 优化
+- 连续多日失败告警此前固定为旧版 markdown，现在同样遵循 `WEWORK_MSG_FORMAT`
+
 ## 2026-11-29
 
 ### 新增
