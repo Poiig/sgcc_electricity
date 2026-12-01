@@ -38,8 +38,9 @@ from fetch_lock import fetch_lock, mark_fetch_finished
 phone = os.getenv("PHONE_NUMBER")
 password = os.getenv("PASSWORD")
 logging.info(
-    "开始本地测试抓取, 登录方式=%s, DB=%s",
+    "开始本地测试抓取, 登录方式=%s, 会话复用=%s, DB=%s",
     os.getenv("LOGIN_METHOD"),
+    os.getenv("SESSION_REUSE", "true"),
     os.getenv("DB_TYPE"),
 )
 fetcher = DataFetcher(phone, password)

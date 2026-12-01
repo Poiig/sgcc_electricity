@@ -51,29 +51,57 @@ const wantedKeys = [
   'recordNum',
   'pageNo',
   'count',
-  'callpay'
+  'callpay',
+  // 阶梯用电页 / 户号下拉
+  'stepObj',
+  'userD',
+  'yearstep',
+  'newmonthdate',
+  'newyear',
+  'dataLists',
+  'selectValue',
+  'cons'
 ];
-return Array.from(document.querySelectorAll('*'))
-  .map((el, index) => {
-    const vm = el.__vue__;
-    if (!vm) return null;
-    const data = {};
-    wantedKeys.forEach((key) => {
-      if (Object.prototype.hasOwnProperty.call(vm, key)) {
-        data[key] = clone(vm[key]);
-      }
-    });
-    if (!Object.keys(data).length) return null;
-    return {
-      index,
-      tag: el.tagName,
-      id: el.id || '',
-      className: String(el.className || '').slice(0, 160),
-      text: (el.innerText || el.textContent || '').trim().slice(0, 500),
-      data
-    };
-  })
-  .filter(Boolean);
+const pickFromVm = (vm) => {
+  if (!vm) return null;
+  const data = {};
+  const bag = vm.$data || {};
+  wantedKeys.forEach((key) => {
+    // 用 in / $data，避免 hasOwnProperty 漏掉代理属性
+    if (key in bag) data[key] = clone(bag[key]);
+    else if (key in vm) data[key] = clone(vm[key]);
+  });
+  return Object.keys(data).length ? data : null;
+};
+const out = [];
+const seen = new Set();
+const pushHit = (vm, meta) => {
+  if (!vm || seen.has(vm)) return;
+  seen.add(vm);
+  const data = pickFromVm(vm);
+  if (!data) return;
+  out.push(Object.assign({ data }, meta || {}));
+};
+// 优先走 #app 组件树（比扫全 DOM 快，且覆盖 $data）
+const rootEl = document.querySelector('#app');
+const root = rootEl && rootEl.__vue__;
+const walk = (c, depth) => {
+  if (!c || depth > 14) return;
+  pushHit(c, { via: 'tree', name: (c.$options && c.$options.name) || '' });
+  (c.$children || []).forEach((ch) => walk(ch, depth + 1));
+};
+if (root) walk(root, 0);
+// DOM 兜底：个别字段只挂在叶子 __vue__ 上
+Array.from(document.querySelectorAll('*')).forEach((el, index) => {
+  pushHit(el.__vue__, {
+    via: 'dom',
+    index,
+    tag: el.tagName,
+    id: el.id || '',
+    className: String(el.className || '').slice(0, 160),
+  });
+});
+return out;
 """
 
 
@@ -88,9 +116,138 @@ def normalize_user_info(components: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(cons, dict):
         cons = {}
     return {
-        "user_name": cons.get("consName") or cons.get("custName") or "",
-        "address": cons.get("elecAddr") or cons.get("addr") or "",
-        "user_id": cons.get("consNo") or cons.get("consId") or "",
+        "user_name": cons.get("consName_dst") or cons.get("consName") or cons.get("custName") or "",
+        "address": cons.get("elecAddr_dst") or cons.get("elecAddr") or cons.get("addr") or "",
+        "user_id": cons.get("consNo_dst") or cons.get("consNo") or cons.get("consId") or "",
+    }
+
+
+def normalize_user_list(components: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从 Vue dataLists 提取绑定户号列表（余额/阶梯/用电页均常见）。
+
+    返回 [{user_id, user_name, address, label}, ...]；无列表时返回 []。
+    """
+    rows = _first_data_value(components, "dataLists") or []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        uid = str(row.get("consNo_dst") or row.get("consNo") or "").strip()
+        # 明文户号多为 10–13 位数字；加密串不含 _dst 时跳过
+        if not uid or not re.fullmatch(r"\d{10,13}", uid):
+            continue
+        if uid in seen:
+            continue
+        seen.add(uid)
+        name = str(
+            row.get("newConsName_dst")
+            or row.get("consName_dst")
+            or row.get("consName")
+            or ""
+        ).strip()
+        addr = str(row.get("elecAddr_dst") or row.get("elecAddr") or "").strip()
+        label = name or uid
+        out.append({
+            "user_id": uid,
+            "user_name": name,
+            "address": addr,
+            "label": label,
+        })
+    return out
+
+
+def normalize_step(components: list[dict[str, Any]], expected_user_id: str = "") -> Optional[dict[str, Any]]:
+    """从阶梯页 Vue state 提取阶梯用电（userD + stepObj）。
+
+    实测（江苏）：
+    - userD.userOne/Two/Three = 一/二/三阶已用电量
+    - stepObj.firstBalPq / secondBalPq = 一/二阶剩余
+    - stepObj.totalYearPq 与一阶已用常一致（年阶梯）
+    - 充电桩等无阶梯时 userD 为空、oneLevelPq 为空
+    户号与 expected 不一致时返回 None，避免切户未刷新误采。
+    """
+    step_obj = _first_data_value(components, "stepObj") or {}
+    if not isinstance(step_obj, dict) or not step_obj:
+        return None
+    user_d = _first_data_value(components, "userD") or {}
+    if not isinstance(user_d, dict):
+        user_d = {}
+
+    cons_no = str(
+        step_obj.get("consNo")
+        or _first_data_value(components, "selectValue")
+        or ""
+    ).strip()
+    expected = str(expected_user_id or "").strip()
+    if expected and cons_no and cons_no != expected:
+        return None
+
+    # 必须有一阶额度字段：充电桩切户后 userD/totalYearPq 可能残留，不能当阶梯
+    one_level_raw = str(step_obj.get("oneLevelPq") or "").strip()
+    if one_level_raw in ("", "-", "—", "None"):
+        return None
+
+    used1 = _safe_float(user_d.get("userOne"), default=None)
+    used2 = _safe_float(user_d.get("userTwo"), default=None)
+    used3 = _safe_float(user_d.get("userThree"), default=None)
+    remain1 = _safe_float(step_obj.get("firstBalPq"), default=None)
+    remain2 = _safe_float(step_obj.get("secondBalPq"), default=None)
+    one_level = _safe_float(step_obj.get("oneLevelPq"), default=None)
+    two_level = _safe_float(step_obj.get("twoLevelPq"), default=None)
+    # userD 未填时，用年累计反推一阶已用
+    if used1 is None:
+        used1 = _safe_float(step_obj.get("totalYearPq"), default=None)
+
+    used1 = used1 if used1 is not None else 0.0
+    used2 = used2 if used2 is not None else 0.0
+    used3 = used3 if used3 is not None else 0.0
+    if remain1 is None:
+        if one_level is not None:
+            remain1 = max(0.0, one_level - used1)
+        else:
+            remain1 = 0.0
+    if remain2 is None:
+        if two_level is not None:
+            remain2 = max(0.0, two_level - used2)
+        else:
+            remain2 = 0.0
+
+    total = used1 + used2 + used3
+    year_total = _safe_float(step_obj.get("totalYearPq"))
+    # 年阶梯：totalYearPq 通常等于各阶已用合计；仅在其 ≥ 分档合计时采用
+    if year_total is not None and year_total >= total:
+        total = year_total
+
+    # 阶段：以已用档位为准（levelFlag 在年阶梯页含义不稳定）
+    if used3 > 0:
+        step_stage = 3
+    elif used2 > 0:
+        step_stage = 2
+    elif remain1 <= 0 and used1 > 0:
+        step_stage = 2
+    else:
+        step_stage = 1
+
+    if used1 <= 0 and remain1 <= 0 and total <= 0:
+        return None
+
+    return {
+        "used_step1": used1,
+        "remain_step1": remain1,
+        "used_step2": used2,
+        "remain_step2": remain2,
+        "used_step3": used3,
+        "total_usage": total,
+        "step_stage": step_stage,
+        "user_id": cons_no or expected,
+        "year_month_page": str(
+            _first_data_value(components, "newmonthdate")
+            or _normalize_ym(step_obj.get("begDate"))
+            or ""
+        ).strip(),
     }
 
 
@@ -105,22 +262,47 @@ def normalize_balance(components: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def normalize_usage(components: list[dict[str, Any]], fetch_days: int = 7) -> dict[str, Any]:
-    """Extract usage data (yearly summary, monthly, daily with TOU) from Vue state."""
+    """Extract usage data (yearly summary, monthly, daily with TOU) from Vue state.
+
+    实测（江苏 95598）：
+    - 月度 tab 上已有 powerData.dataInfo / mothEleList，以及 sevenEleList（7 天+分时）
+    - 点「近30天」后 thirtyEleList 可能仍为空，sevenEleList / tableData 会扩到约 30 天
+    """
     power_data = _first_data_value(components, "powerData") or _first_data_value(components, "tableData_t") or {}
     info = power_data.get("dataInfo") or {}
     month_rows = power_data.get("mothEleList") or _first_data_value(components, "mothData") or []
 
-    if fetch_days == 30:
-        daily_keys = ("thirtyEleList", "thirtyEleList_t", "tableData", "new_sevenEleList", "sevenEleList")
-    else:
-        daily_keys = ("tableData", "new_sevenEleList", "sevenEleList", "thirtyEleList", "thirtyEleList_t")
-
-    daily_rows = _pick_daily_rows(components, daily_keys, require_tou=True)
+    # 日序列候选：30 天模式也必须包含 sevenEleList（站点常把 30 天写进这个字段）
+    daily_keys = (
+        "thirtyEleList",
+        "thirtyEleList_t",
+        "sevenEleList",
+        "sevenEleList_t",
+        "new_sevenEleList",
+        "tableData",
+        "tableData_t",
+    )
+    min_days = 25 if fetch_days == 30 else 1
+    daily_rows = _pick_daily_rows(components, daily_keys, require_tou=True, min_len=min_days)
     if not daily_rows:
-        daily_rows = _pick_daily_rows(components, daily_keys, require_tou=False)
+        daily_rows = _pick_daily_rows(components, daily_keys, require_tou=False, min_len=min_days)
+    if fetch_days == 30 and not daily_rows:
+        # 尚未点近30天时，至少带回已有的 7 天，供调用方判断要不要再点 radio
+        daily_rows = _pick_daily_rows(components, daily_keys, require_tou=True, min_len=1)
+        if not daily_rows:
+            daily_rows = _pick_daily_rows(components, daily_keys, require_tou=False, min_len=1)
+
+    year = str(info.get("year") or _first_data_value(components, "queryYear") or "")
+    daily = [
+        row for row in (
+            _normalize_daily_row(r, year) for r in daily_rows if isinstance(r, dict)
+        ) if row
+    ]
+    if fetch_days == 7 and len(daily) > 7:
+        daily = sorted(daily, key=lambda x: x.get("date", ""), reverse=True)[:7]
 
     return {
-        "year": str(info.get("year") or _first_data_value(components, "queryYear") or ""),
+        "year": year,
         "yearly_usage": _safe_float(info.get("totalEleNum")),
         "yearly_charge": _safe_float(info.get("totalEleCost")),
         "recent_total_usage": _safe_float(_first_data_value(components, "tariffC")),
@@ -129,12 +311,7 @@ def normalize_usage(components: list[dict[str, Any]], fetch_days: int = 7) -> di
             "end": _first_data_value(components, "end"),
         },
         "months": [_normalize_usage_month(row) for row in month_rows if isinstance(row, dict)],
-        "daily": [
-            row for row in (
-                _normalize_daily_row(r, str(info.get("year") or _first_data_value(components, "queryYear") or ""))
-                for r in daily_rows if isinstance(r, dict)
-            ) if row
-        ],
+        "daily": daily,
         "raw": power_data,
     }
 
@@ -308,20 +485,35 @@ def _data_values(components: list[dict[str, Any]], key: str) -> list[Any]:
     return [(component.get("data") or {}).get(key) for component in components if key in (component.get("data") or {})]
 
 
-def _pick_daily_rows(components: list[dict[str, Any]], keys: tuple[str, ...], require_tou: bool) -> list[Any]:
-    """从 Vue state 中选择最合适的日用电列表（优先条数更多的）。"""
+def _pick_daily_rows(
+    components: list[dict[str, Any]],
+    keys: tuple[str, ...],
+    require_tou: bool,
+    min_len: int = 1,
+) -> list[Any]:
+    """从 Vue state 中选择最合适的日用电列表（优先条数更多的）。
+
+    tableData 在月度 tab 上可能是月序列（monthEleNum），必须用 dayElePq 过滤掉。
+    """
     best: list[Any] = []
     tou_field = "thisVPq"
     total_field = "dayElePq"
     for key in keys:
         for row in _data_values(components, key):
-            if not isinstance(row, list) or not row:
+            if not isinstance(row, list) or len(row) < min_len:
+                continue
+            # 只要日序列，排除月度 tableData
+            if not any(
+                isinstance(item, dict) and item.get(total_field) is not None
+                for item in row
+            ):
                 continue
             if require_tou:
-                if not any(item.get(tou_field) is not None for item in row if isinstance(item, dict)):
+                if not any(
+                    isinstance(item, dict) and item.get(tou_field) not in (None, "")
+                    for item in row
+                ):
                     continue
-            elif not any(item.get(total_field) is not None for item in row if isinstance(item, dict)):
-                continue
             if len(row) > len(best):
                 best = row
     return best

@@ -26,6 +26,7 @@ from io import BytesIO
 from PIL import Image
 from captcha_solver.tencent import TencentCaptchaHandler
 from fetchers import vue_state
+import browser_session
 import platform
 import numpy as np
 
@@ -341,6 +342,10 @@ class DataFetcher:
         chrome_options.add_argument("--disable-blink-features=AutomationControlled")
         chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
         chrome_options.add_experimental_option("useAutomationExtension", False)
+        # 持久 profile：养瑞数/TDID/TDC_itoken，跨轮复用身份
+        profile = browser_session.profile_dir()
+        chrome_options.add_argument(f"--user-data-dir={profile}")
+        chrome_options.page_load_strategy = "eager"
         if browser_ua:
             chrome_options.add_argument(f"user-agent={browser_ua}")
         chrome_options.add_argument(f"--force-device-scale-factor={browser_device_scale_factor}")
@@ -357,6 +362,8 @@ class DataFetcher:
 
     def _get_webdriver(self):
         logging.info(f"正在初始化 WebDriver, 平台: {platform.system()}")
+        profile = browser_session.profile_dir()
+        logging.info("浏览器 profile: %s", profile)
         if platform.system() == 'Windows':
             from selenium.webdriver.edge.options import Options as EdgeOptions
             edge_options = EdgeOptions()
@@ -364,6 +371,8 @@ class DataFetcher:
             edge_options.add_argument("--disable-blink-features=AutomationControlled")
             edge_options.add_experimental_option("excludeSwitches", ["enable-automation"])
             edge_options.add_experimental_option("useAutomationExtension", False)
+            edge_options.add_argument(f"--user-data-dir={profile}")
+            edge_options.page_load_strategy = "eager"
             edge_options.add_argument(
                 "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0")
@@ -388,7 +397,7 @@ class DataFetcher:
                 logging.info("使用 Chromium 浏览器 (Docker headless 模式)")
             else:
                 service = self._find_chromedriver()
-                logging.info("使用 Chrome 浏览器 (Linux 桌面模式)")
+                logging.info("使用 Chrome 浏览器 (桌面模式)")
 
             driver = webdriver.Chrome(options=chrome_options, service=service)
             driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
@@ -414,6 +423,75 @@ class DataFetcher:
 
         logging.info("WebDriver 初始化完成")
         return driver
+
+    def _try_reuse_session(self, driver) -> list:
+        """尝试恢复会话并验证能拉到户号；成功返回户号列表，失败返回空列表。"""
+        if not browser_session.session_reuse_enabled():
+            logging.info("SESSION_REUSE 已关闭，跳过会话复用")
+            return []
+        logging.info("尝试复用已保存会话（免登录）...")
+        browser_session.restore_session(driver)
+        try:
+            driver.get(BALANCE_URL)
+            WebDriverWait(driver, min(20, self.DRIVER_IMPLICITY_WAIT_TIME)).until(
+                EC.presence_of_element_located((By.TAG_NAME, "body"))
+            )
+            time.sleep(min(3, self._step_wait))
+        except Exception as exc:
+            logging.info("会话探测打开余额页失败: %s", exc)
+            return []
+        if not browser_session.is_logged_in_page(driver):
+            logging.info("会话复用失败：仍在登录页或未见用户区")
+            return []
+        try:
+            user_ids = self._get_user_ids(driver) or []
+        except Exception as exc:
+            logging.info("会话复用失败：拉取户号异常: %s", exc)
+            return []
+        if not user_ids:
+            logging.info("会话复用失败：户号列表为空（按无可用会话处理）")
+            return []
+        logging.info("会话复用成功，共 %d 个户号: %s", len(user_ids), user_ids)
+        return user_ids
+
+    def _perform_login(self, driver) -> None:
+        """执行登录：本地强制扫码；Docker 走 LOGIN_METHOD / DEBUG_MODE。"""
+        in_docker = "PYTHON_IN_DOCKER" in os.environ
+        if not in_docker:
+            logging.info("本地运行：会话不可用，使用扫码登录")
+            driver.get(LOGIN_URL)
+            WebDriverWait(driver, self.DRIVER_IMPLICITY_WAIT_TIME * 3).until(
+                EC.visibility_of_element_located((By.CLASS_NAME, "user"))
+            )
+            time.sleep(self._step_wait)
+            if not self._qr_login(driver, reason="本地扫码登录"):
+                raise Exception("扫码登录失败")
+            return
+
+        login_method = os.getenv("LOGIN_METHOD", "password").lower()
+        if login_method == "qrcode":
+            logging.info("登录方式: 扫码登录")
+            driver.get(LOGIN_URL)
+            WebDriverWait(driver, self.DRIVER_IMPLICITY_WAIT_TIME * 3).until(
+                EC.visibility_of_element_located((By.CLASS_NAME, "user"))
+            )
+            time.sleep(self._step_wait)
+            if self._qr_login(driver, reason="直接扫码登录"):
+                logging.info("扫码登录成功!")
+            else:
+                raise Exception("扫码登录失败")
+        elif os.getenv("DEBUG_MODE", "false").lower() == "true":
+            if self._login(driver, phone_code=True):
+                logging.info("登录成功")
+            else:
+                logging.info("登录失败")
+                raise Exception("登录失败")
+        else:
+            if self._login(driver):
+                logging.info("登录成功")
+            else:
+                logging.info("登录失败")
+                raise Exception("登录失败")
 
     def _solve_captcha_local(self, driver) -> bool:
         """本地 OCR/图像匹配解算点选验证码。"""
@@ -820,7 +898,6 @@ class DataFetcher:
         driver = self._get_webdriver()
         ErrorWatcher.instance().set_driver(driver)
 
-        time.sleep(self._step_wait)
         logging.info("WebDriver 已就绪")
         # 根据配置选择推送方式，ENABLE_HA_PUSH=false 时跳过 HA 推送
         enable_ha_push = os.getenv("ENABLE_HA_PUSH", "true").strip().strip('"').strip("'").lower() not in ("false", "0", "no")
@@ -832,63 +909,52 @@ class DataFetcher:
                 updator = MQTTSensorUpdator()
             else:
                 updator = SensorUpdator()
-        
+
+        reused = False
+        user_id_list = []
         try:
-            login_method = os.getenv("LOGIN_METHOD", "password").lower()
-            if login_method == "qrcode":
-                # 直接扫码登录模式
-                logging.info("登录方式: 扫码登录")
-                driver.get(LOGIN_URL)
-                WebDriverWait(driver, self.DRIVER_IMPLICITY_WAIT_TIME * 3).until(
-                    EC.visibility_of_element_located((By.CLASS_NAME, "user")))
+            user_id_list = self._try_reuse_session(driver)
+            reused = bool(user_id_list)
+            if not reused:
+                self._perform_login(driver)
+                logging.info("登录成功! 当前页面: %s", driver.current_url)
+                browser_session.save_session(driver)
+                driver.get(BALANCE_URL)
                 time.sleep(self._step_wait)
-                if self._qr_login(driver, reason="直接扫码登录"):
-                    logging.info("扫码登录成功!")
-                else:
-                    raise Exception("扫码登录失败")
-            elif os.getenv("DEBUG_MODE", "false").lower() == "true":
-                if self._login(driver,phone_code=True):
-                    logging.info("登录成功")
-                else:
-                    logging.info("登录失败")
-                    raise Exception("登录失败")
+                logging.info("正在获取用户 ID 列表...")
+                user_id_list = self._get_user_ids(driver)
             else:
-                if self._login(driver):
-                    logging.info("登录成功")
-                else:
-                    logging.info("登录失败")
-                    raise Exception("登录失败")
+                browser_session.save_session(driver)
         except Exception as e:
             logging.error(
                 f"浏览器异常退出: {e}，剩余重试次数 {self.RETRY_TIMES_LIMIT}")
             driver.quit()
             return {"login": False, "error": f"登录失败: {e}", "ok": [], "failed": [], "skipped": []}
 
-        logging.info(f"登录成功! 当前页面: {driver.current_url}")
-        time.sleep(self._step_wait)
-        # 导航到电费余额页面（某些版本有 el-dropdown 用户切换）
-        driver.get(BALANCE_URL)
-        time.sleep(self._step_wait)
-        logging.info("正在获取用户 ID 列表...")
-        user_id_list = self._get_user_ids(driver)
         if not user_id_list:
             logging.error("获取用户 ID 列表失败")
             driver.quit()
             return {"login": True, "error": "获取用户 ID 列表失败", "ok": [], "failed": [], "skipped": []}
-        logging.info(f"共获取到 {len(user_id_list)} 个用户: {user_id_list}, 其中 {self.IGNORE_USER_ID} 将被忽略")
-        time.sleep(self._step_wait)
+        ignored = set(self.IGNORE_USER_ID or [])
+        active_users = [uid for uid in user_id_list if uid not in ignored]
+        skipped_users = [uid for uid in user_id_list if uid in ignored]
+        logging.info(
+            "共获取到 %s 个用户: %s；忽略 %s；实际处理 %s（会话=%s）",
+            len(user_id_list),
+            user_id_list,
+            skipped_users,
+            active_users,
+            "复用" if reused else "新登录",
+        )
+        if not reused:
+            time.sleep(self._step_wait)
 
         fetch_results = []
-        failed_users, skipped_users = [], []
+        failed_users = []
 
-        for userid_index, user_id in enumerate(user_id_list):           
-            logging.info(f"===== 开始处理第 {userid_index + 1}/{len(user_id_list)} 个用户: {user_id} =====")
+        for userid_index, user_id in enumerate(active_users):
+            logging.info(f"===== 开始处理第 {userid_index + 1}/{len(active_users)} 个用户: {user_id} =====")
             try:
-                if user_id in self.IGNORE_USER_ID:
-                    logging.info(f"用户 {user_id} 在忽略列表中, 跳过")
-                    skipped_users.append(user_id)
-                    continue
-
                 # 仅测交费记录：扫码登录后跳过余额/用电，只跑 paymentRecord
                 only_payment = os.getenv("FETCH_ONLY_PAYMENT", "").strip().lower() in (
                     "1", "true", "yes",
@@ -921,18 +987,18 @@ class DataFetcher:
                     time.sleep(self._step_wait)
                     continue
 
-                driver.get(BALANCE_URL)
-                time.sleep(self._step_wait)
-                logging.info(f"正在 userAcc 页面切换到用户 [{user_id}]...")
+                # 用电量页可 Vue 取余额+年/月/日，少一次 userAcc 整页加载
+                self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
+                logging.info(f"正在用电量页面切换到用户 [{user_id}]...")
                 if not self._switch_to_user(driver, user_id, userid_index):
-                    logging.warning(f"用户 [{user_id}] 在余额页切换失败, 跳过")
+                    logging.warning(f"用户 [{user_id}] 在用电量页切换失败, 跳过")
                     failed_users.append(user_id)
                     continue
 
                 current_userid = self._get_current_userid(driver)
                 if current_userid and current_userid != user_id:
                     logging.warning(
-                        f"余额页户号仍为 {current_userid}, 期望 {user_id}, 跳过该用户"
+                        f"用电量页户号仍为 {current_userid}, 期望 {user_id}, 跳过该用户"
                     )
                     failed_users.append(user_id)
                     continue
@@ -964,7 +1030,7 @@ class DataFetcher:
                 })
                 time.sleep(self._step_wait)
             except Exception as e:
-                if (userid_index != len(user_id_list)):
+                if userid_index + 1 < len(active_users):
                     logging.info(f"用户 {user_id} 数据获取失败: {e}, 继续处理下一个用户")
                 else:
                     logging.info(f"用户 {user_id} 数据获取失败: {e}")
@@ -978,113 +1044,189 @@ class DataFetcher:
             push_fetch_summary(fetch_results)
         except Exception as exc:
             logging.warning("数据汇总推送失败 (非致命): %s", exc)
+        # 整轮结束后再落盘一次，刷新 session cookie / storage TTL
+        if fetch_results:
+            try:
+                browser_session.save_session(driver)
+            except Exception as exc:
+                logging.warning("结束前保存会话失败 (非致命): %s", exc)
         driver.quit()
         return {"login": True, "error": "", "ok": [r["user_id"] for r in fetch_results],
                 "failed": failed_users, "skipped": skipped_users}
 
 
     def _get_current_userid(self, driver) -> str:
-        """读取当前页面的用户户号（兼容多种页面布局，不使用隐式等待阻塞）"""
-        # 方式一：从页面源码正则匹配（最快，不等待 DOM）
+        """读取当前页面户号：优先 Vue selectValue/cons，再轻量 DOM，最后 page_source。"""
+        # 方式零：Vue（免拉整页 HTML，也避开隐式等待）
         try:
-            page_source = driver.page_source or ""
-            match = re.search(r"用电户号[:：\s]*([0-9]{13})", page_source)
-            if match:
-                return match.group(1)
-            ids = re.findall(r"\b(\d{13})\b", page_source)
-            if ids:
-                return ids[0]
+            uid = driver.execute_script("""
+                const root = document.querySelector('#app') && document.querySelector('#app').__vue__;
+                const seen = new Set();
+                let hit = '';
+                const take = (vm) => {
+                  if (!vm || seen.has(vm) || hit) return;
+                  seen.add(vm);
+                  const bag = vm.$data || {};
+                  const cand = [
+                    bag.selectValue,
+                    bag.cons && (bag.cons.consNo_dst || bag.cons.consNo),
+                    bag.consInfo && (bag.consInfo.consNo_dst || bag.consInfo.consNo),
+                    bag.stepObj && bag.stepObj.consNo,
+                  ];
+                  for (const c of cand) {
+                    const s = String(c || '').trim();
+                    if (/^\\d{10,13}$/.test(s)) { hit = s; return; }
+                  }
+                  (vm.$children || []).forEach(take);
+                };
+                if (root) take(root);
+                return hit;
+            """) or ""
+            if uid:
+                return str(uid).strip()
         except Exception:
             pass
-        # 方式二：从 houseNum 区域读取（阶梯页/用电量页）
+
         try:
-            for span in driver.find_elements(By.CSS_SELECTOR, ".houseNum li.righ span, .houseNum .righ span"):
-                matches = re.findall(r"\b\d{13}\b", span.text or "")
-                if matches:
-                    return matches[-1]
-        except Exception:
-            pass
-        # 方式三：从"用电户号"标签中读取
-        try:
-            for label in driver.find_elements(By.XPATH, "//*[contains(normalize-space(.), '用电户号')]"):
-                matches = re.findall(r"\b\d{13}\b", label.text or "")
-                if matches:
-                    return matches[-1]
-        except Exception:
-            pass
-        # 方式四：从 el-select 当前值读取
-        try:
-            for inp in driver.find_elements(By.CSS_SELECTOR, ".houseNum .el-select .el-input__inner"):
-                matches = re.findall(r"\b\d{13}\b", inp.get_attribute("value") or inp.text or "")
-                if matches:
-                    return matches[-1]
-        except Exception:
-            pass
+            driver.implicitly_wait(0)
+            # 方式一：houseNum 区域
+            try:
+                for span in driver.find_elements(By.CSS_SELECTOR, ".houseNum li.righ span, .houseNum .righ span"):
+                    matches = re.findall(r"\b\d{13}\b", span.text or "")
+                    if matches:
+                        return matches[-1]
+            except Exception:
+                pass
+            # 方式二：el-select 当前值（偶有明文户号）
+            try:
+                for inp in driver.find_elements(By.CSS_SELECTOR, ".houseNum .el-select .el-input__inner"):
+                    matches = re.findall(r"\b\d{13}\b", inp.get_attribute("value") or inp.text or "")
+                    if matches:
+                        return matches[-1]
+            except Exception:
+                pass
+            # 方式三：页面源码正则
+            try:
+                page_source = driver.page_source or ""
+                match = re.search(r"用电户号[:：\s]*([0-9]{13})", page_source)
+                if match:
+                    return match.group(1)
+                ids = re.findall(r"\b(\d{13})\b", page_source)
+                if ids:
+                    return ids[0]
+            except Exception:
+                pass
+        finally:
+            driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
         return ""
 
-    def _navigate_spa(self, driver, url: str, timeout: int = 15) -> str:
-        """通过 SPA 路由或菜单跳转，避免 driver.get 重置当前户号"""
+    def _navigate_spa(self, driver, url: str, timeout: int = 15, menu_hint: str = "") -> str:
+        """SPA 路由跳转，尽量保留当前户号，避免整页 driver.get 重载。
+
+        成功返回方式标记；失败返回空字符串，由调用方 _goto 再 driver.get。
+        早停策略（URL 相对起点一直不变才算停滞）：
+        - menu-hint/menu-href：3s（多为误点，再等也没用）
+        - router-*：8s（给慢网/异步 push 留余量，仍短于满 timeout）
+        URL 一旦变化但尚未落到目标 page_key，重置停滞计数并等到满 timeout。
+        """
         path = url.replace("https://95598.cn", "").split("?")[0]
         page_key = path.rstrip("/").split("/")[-1]
+        if page_key and page_key in (driver.current_url or ""):
+            logging.info(f"已在目标页 {page_key}，跳过导航")
+            return "already"
+        start_url = driver.current_url or ""
         script = """
         const path = arguments[0];
-        const pageKey = arguments[2];
+        const pageKey = arguments[1];
+        const menuHint = arguments[2] || '';
         const matchText = (el) => ((el.innerText || el.textContent || '') + '').trim();
-        const clickMenu = () => {
-          const el = Array.from(document.querySelectorAll('a, li, span, strong, div'))
-            .find(e => e.offsetParent !== null && /阶梯/.test(matchText(e)));
-          if (el) { el.click(); return true; }
-          const link = document.querySelector('a[href*="' + pageKey + '"]');
-          if (link) { link.click(); return true; }
-          return false;
-        };
-        if (clickMenu()) return 'menu';
         const findRouter = () => {
           const app = document.querySelector('#app');
           if (app && app.__vue__ && app.__vue__.$router) return app.__vue__.$router;
-          for (const el of document.querySelectorAll('*')) {
-            let vm = el.__vue__;
-            while (vm) {
-              if (vm.$router) return vm.$router;
-              vm = vm.$parent;
+          const root = app && app.__vue__;
+          const seen = new Set();
+          const walk = (vm) => {
+            if (!vm || seen.has(vm)) return null;
+            seen.add(vm);
+            if (vm.$router) return vm.$router;
+            for (const ch of (vm.$children || [])) {
+              const r = walk(ch);
+              if (r) return r;
             }
-          }
-          return null;
+            return null;
+          };
+          return root ? walk(root) : null;
         };
         const router = findRouter();
-        const paths = [
-          '/stepElectricityConsumption',
-          '/osgweb/stepElectricityConsumption',
-          'stepElectricityConsumption',
-          path,
-        ];
+        const paths = [path, '/osgweb/' + pageKey, '/' + pageKey, pageKey];
         if (router) {
           for (const p of paths) {
-            try {
-              router.push(p);
-              return 'router:' + p;
-            } catch (e) {}
-            try {
-              router.push({ path: p });
-              return 'router-obj:' + p;
-            } catch (e) {}
+            try { router.push(p); return 'router:' + p; } catch (e) {}
+            try { router.push({ path: p }); return 'router-obj:' + p; } catch (e) {}
           }
         }
-        clickMenu();
-        return 'menu-retry';
+        const clickMenu = () => {
+          if (menuHint) {
+            const re = new RegExp(menuHint);
+            // 收窄到侧栏/导航，避免扫全页误点
+            const scopes = [
+              document.querySelector('.el-menu'),
+              document.querySelector('.el-aside'),
+              document.querySelector('nav'),
+              document.querySelector('.sidebar'),
+              document.querySelector('#app'),
+            ].filter(Boolean);
+            const pools = scopes.length
+              ? scopes.flatMap(s => Array.from(s.querySelectorAll('a, li, span, strong')))
+              : Array.from(document.querySelectorAll('a, li'));
+            const el = pools.find(e => e.offsetParent !== null && re.test(matchText(e)) && matchText(e).length < 40);
+            if (el) { el.click(); return 'menu-hint'; }
+          }
+          const link = document.querySelector('a[href*="' + pageKey + '"]');
+          if (link) { link.click(); return 'menu-href'; }
+          return '';
+        };
+        return clickMenu() || 'fail';
         """
         try:
-            method = driver.execute_script(script, path, url, page_key) or "unknown"
+            method = driver.execute_script(script, path, page_key, menu_hint) or "unknown"
+            if method == "fail":
+                return ""
+            # 误点早停短；router 可能慢成功，多等一会；URL 有变化则等满 timeout
+            if str(method).startswith("router"):
+                stagnant_limit = 8
+            else:
+                stagnant_limit = 3
+            stagnant = 0
             for i in range(timeout):
                 time.sleep(1)
-                if page_key in (driver.current_url or ""):
+                cur = driver.current_url or ""
+                if page_key in cur:
                     logging.info(f"SPA 跳转成功 {path} (方式={method}, 耗时={i + 1}s)")
                     return method
-            logging.warning(f"SPA 跳转未生效 (方式={method}), 当前 URL={driver.current_url}")
-            return "failed"
+                if cur == start_url:
+                    stagnant += 1
+                    if stagnant >= stagnant_limit:
+                        logging.warning(
+                            f"SPA 跳转早停 {path} (方式={method}, {stagnant}s URL 未变，"
+                            f"阈值={stagnant_limit}s)，将回退 driver.get"
+                        )
+                        return ""
+                else:
+                    # 已开始跳转但尚未落到目标 path，继续等到满 timeout
+                    stagnant = 0
+            logging.warning(f"SPA 跳转超时 {path} (方式={method})，将回退 driver.get")
         except Exception as e:
-            logging.warning(f"SPA 跳转异常: {e}")
-            return "error"
+            logging.debug(f"SPA 跳转异常 {path}: {e}")
+        return ""
+
+    def _goto(self, driver, url: str, menu_hint: str = "") -> None:
+        """优先 SPA 跳转；失败再 driver.get（整页加载兜底，不缩短 step_wait）。"""
+        if self._navigate_spa(driver, url, menu_hint=menu_hint):
+            time.sleep(self._step_wait)
+            return
+        driver.get(url)
+        time.sleep(self._step_wait)
 
     def _set_session_user(self, driver, user_id: str) -> None:
         """尝试将会话中的当前户号写入 storage / Vue state"""
@@ -1110,13 +1252,14 @@ class DataFetcher:
     SWITCH_USER_ATTEMPTS = 3
 
     def _switch_to_user(self, driver, user_id: str, userid_index: int = 0) -> bool:
-        """切换到指定户号（与 _get_user_ids 相同的 el-select 方式）。
+        """切换到指定户号。全程隐式等待归零，避免 find_elements 空等 60s。
 
         下拉框偶尔加载不出选项（0 个），此时刷新当前页面重试，最多 SWITCH_USER_ATTEMPTS 次。
         """
         current = self._get_current_userid(driver)
         if current == user_id:
             logging.info(f"用户 [{user_id}] 已是当前选中用户, 无需切换")
+            self._set_session_user(driver, user_id)
             return True
 
         for attempt in range(1, self.SWITCH_USER_ATTEMPTS + 1):
@@ -1129,10 +1272,13 @@ class DataFetcher:
                 time.sleep(self._step_wait)
                 if self._get_current_userid(driver) == user_id:
                     logging.info(f"用户 [{user_id}] 已是当前选中用户, 无需切换")
+                    self._set_session_user(driver, user_id)
                     return True
             result = self._switch_to_user_once(driver, user_id, userid_index)
             if result is not None:
-                if not result:
+                if result:
+                    self._set_session_user(driver, user_id)
+                else:
                     self._save_debug_snapshot(driver, f"switch_{user_id}")
                 return result
 
@@ -1141,21 +1287,17 @@ class DataFetcher:
         return False
 
     def _wait_user_options(self, driver, timeout: int):
-        """等待用户下拉选项出现（临时关闭隐式等待，避免空下拉框每次都等满隐式等待时间）。"""
-        driver.implicitly_wait(0)
-        try:
-            deadline = time.monotonic() + timeout
-            while True:
-                # 过滤掉年份选项（如 2024/2025/2026），只保留用户选项
-                options = [
-                    o for o in driver.find_elements(By.CSS_SELECTOR, ".el-select-dropdown__item")
-                    if not re.match(r"^\d{4}$", self._option_text(driver, o).strip())
-                ]
-                if options or time.monotonic() >= deadline:
-                    return options
-                time.sleep(1)
-        finally:
-            driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
+        """等待用户下拉选项出现（调用方已关闭隐式等待）。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            # 过滤掉年份选项（如 2024/2025/2026），只保留用户选项
+            options = [
+                o for o in driver.find_elements(By.CSS_SELECTOR, ".el-select-dropdown__item")
+                if not re.match(r"^\d{4}$", self._option_text(driver, o).strip())
+            ]
+            if options or time.monotonic() >= deadline:
+                return options
+            time.sleep(0.5)
 
     def _switch_to_user_once(self, driver, user_id: str, userid_index: int):
         """尝试切换一次。返回 True 成功；False 有选项但没切换成功；None 下拉框没有选项（可重试）。"""
@@ -1163,6 +1305,7 @@ class DataFetcher:
         option_label = self._option_label_map.get(user_id, "")
         user_name = self._user_name_map.get(user_id, "")
 
+        driver.implicitly_wait(0)
         try:
             # 关闭可能挡住页面的确认弹窗（与 _choose_current_userid 一致）
             for btn in driver.find_elements(By.CLASS_NAME, "button_confirm"):
@@ -1179,29 +1322,33 @@ class DataFetcher:
 
             driver.execute_script("arguments[0].click();", select_inputs[0])
             time.sleep(self._step_wait)
-            user_options = self._wait_user_options(driver, timeout=15)
+            # 选项常只显示户名（如 *凡（住宅）），按 label/户名匹配
+            # 12s：兼顾慢加载；仍远小于隐式 60s。失败由 SWITCH_USER_ATTEMPTS 刷新重试
+            user_options = self._wait_user_options(driver, timeout=12)
             logging.info(f"用户下拉框共 {len(user_options)} 个用户选项")
             if not user_options:
                 return None
 
+            def _match_opt(text: str) -> bool:
+                if user_id in text or user_id in re.findall(r"\b\d{13}\b", text):
+                    return True
+                if option_label and (
+                    text.strip() == option_label.strip() or option_label.strip() in text
+                ):
+                    return True
+                if user_name and user_name in text:
+                    return True
+                return False
+
             for opt in user_options:
                 text = self._option_text(driver, opt)
-                if user_id in text or user_id in re.findall(r"\b\d{13}\b", text):
-                    driver.execute_script("arguments[0].click();", opt)
-                    time.sleep(self._step_wait)
-                    if self._get_current_userid(driver) == user_id:
-                        logging.info(f"已切换到用户 [{user_id}]")
-                        return True
-                if option_label:
-                    matched = text.strip() == option_label.strip()
-                else:
-                    matched = bool(user_name) and user_name in text
-                if matched:
-                    driver.execute_script("arguments[0].click();", opt)
-                    time.sleep(self._step_wait)
-                    if self._get_current_userid(driver) == user_id:
-                        logging.info(f"已切换到用户 [{user_id}] ({user_name or text})")
-                        return True
+                if not _match_opt(text):
+                    continue
+                driver.execute_script("arguments[0].click();", opt)
+                time.sleep(self._step_wait)
+                if self._get_current_userid(driver) == user_id:
+                    logging.info(f"已切换到用户 [{user_id}] ({user_name or text})")
+                    return True
 
             if 0 <= userid_index < len(user_options):
                 driver.execute_script("arguments[0].click();", user_options[userid_index])
@@ -1215,9 +1362,12 @@ class DataFetcher:
                 f"切换用户 [{user_id}] 失败, 当前户号={self._get_current_userid(driver) or '未知'}, "
                 f"索引={userid_index}, 可选: {texts}"
             )
+            return False
         except Exception as e:
             logging.warning(f"切换用户 [{user_id}] 异常: {e}")
-        return False
+            return False
+        finally:
+            driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
 
     def _save_debug_snapshot(self, driver, name: str) -> None:
         """保存截图和页面源码，便于排查（保存在 data/errors/screenshots/ 下）。"""
@@ -1361,90 +1511,136 @@ class DataFetcher:
         return balance, enhanced_balance
 
     def _get_all_data(self, driver, user_id, userid_index):
-        logging.info(f"[{user_id}] 正在获取电费余额...")
-        balance, enhanced_balance = self._fetch_balance(driver, user_id, userid_index)
-        if balance is None:
-            logging.error(f"[{user_id}] 获取电费余额失败")
-        else:
-            logging.info(f"[{user_id}] 电费余额: {balance} 元")
-
-        user_name = self._user_name_map.get(user_id, "")
-        if self.db is not None and not user_name:
-            try:
-                components = vue_state.selected_vue_data(driver)
-                user_info = vue_state.normalize_user_info(components)
-                user_name = user_info.get("user_name", "")
-                if user_name:
-                    self._user_name_map[user_id] = user_name
-                    logging.info(f"[{user_id}] 从 Vue state 获取用户名: {user_name}")
-            except Exception as e:
-                logging.warning(f"[{user_id}] 用户名获取失败: {e}")
-        if user_name:
-            logging.info(f"[{user_id}] 用户名: {user_name}")
-
-        # 阶梯用电查询（仅住宅用户，余额获取后立即查询）
-        step_data = None
-        if user_name and '住宅' in user_name:
-            step_data = self._get_step_electricity(driver, user_id, user_name, userid_index)
-        elif user_name:
-            logging.info(f"[{user_id}] 非住宅用户({user_name}), 跳过阶梯用电查询")
-
-        logging.info(f"[{user_id}] 正在切换到用电量页面...")
-        driver.get(ELECTRIC_USAGE_URL)
-        time.sleep(self._step_wait)
-        if not self._switch_to_user(driver, user_id, userid_index):
-            logging.warning(f"[{user_id}] 用电量页面用户切换失败, 当前户号={self._get_current_userid(driver) or '未知'}")
-        time.sleep(self._step_wait)
-
+        """假定已在用电量页且户号已切换；一次 Vue 扫描尽量取齐余额/年/月/日/账单。"""
         fetch_days = int(os.getenv("DAILY_FETCH_DAYS", 30))
         if fetch_days not in (7, 30):
             fetch_days = 7
 
-        # ---- Vue state 提取年度/月度数据（日用电留给 _get_daily_usage_data 按配置拉取）----
+        user_name = self._user_name_map.get(user_id, "")
+        balance = None
+        enhanced_balance = None
         tou_data = None
+        vue_daily_records: list = []
         vue_daily_date, vue_daily_usage = None, None
         vue_yearly_usage, vue_yearly_charge = None, None
         vue_months, vue_month_usages, vue_month_charges = None, None, None
+        bill_tou_data = None
+        components = []
 
-        if self.db is not None:
-            try:
-                components = vue_state.selected_vue_data(driver)
-                usage_info = vue_state.normalize_usage(components, fetch_days=fetch_days)
-                tou_data = {k: v for k, v in usage_info.items() if k != "daily"}
-                tou_data["daily"] = []
+        logging.info(f"[{user_id}] 正在从用电量页 Vue 提取数据...")
+        try:
+            components = vue_state.selected_vue_data(driver)
+            usage_info = vue_state.normalize_usage(components, fetch_days=fetch_days)
+            tou_data = {k: v for k, v in usage_info.items() if k != "daily"}
+            vue_daily_records = list(usage_info.get("daily") or [])
+            tou_data["daily"] = list(vue_daily_records)
 
-                logging.info(f"[{user_id}] [分时电量] 年度={usage_info.get('year')}, "
-                             f"已获取 {len(usage_info.get('months', []))} 个月的月度分时数据")
+            vue_yearly_usage = usage_info.get("yearly_usage")
+            vue_yearly_charge = usage_info.get("yearly_charge")
+            months_info = usage_info.get("months", [])
+            if months_info:
+                vue_months = [m.get("month", "") for m in months_info]
+                vue_month_usages = [m.get("total_usage") for m in months_info]
+                vue_month_charges = [m.get("total_charge") for m in months_info]
 
-                vue_yearly_usage = usage_info.get("yearly_usage")
-                vue_yearly_charge = usage_info.get("yearly_charge")
+            if vue_daily_records:
+                latest = max(vue_daily_records, key=lambda r: r.get("date") or "")
+                vue_daily_date = latest.get("date")
+                vue_daily_usage = latest.get("total_usage")
 
-                months_info = usage_info.get("months", [])
-                if months_info:
-                    vue_months = [m.get("month", "") for m in months_info]
-                    vue_month_usages = [m.get("total_usage") for m in months_info]
-                    vue_month_charges = [m.get("total_charge") for m in months_info]
-            except Exception as e:
-                logging.warning(f"[{user_id}] 分时电量数据获取失败: {e}")
+            if not user_name:
+                user_info = vue_state.normalize_user_info(components)
+                user_name = user_info.get("user_name", "") or ""
+                if not user_name:
+                    elec = vue_state._first_data_value(components, "electric") or {}
+                    if isinstance(elec, dict):
+                        user_name = str(elec.get("consName_dst") or elec.get("consName") or "").strip()
+                if user_name:
+                    self._user_name_map[user_id] = user_name
 
-        # 从用电量页面尝试补充余额（仅当 userAcc 未取到且户号已切换）
-        if self.db is not None and balance is None:
-            try:
-                components = vue_state.selected_vue_data(driver)
-                elec_bal = vue_state.normalize_electric_balance(components, expected_user_id=user_id)
-                if not elec_bal.get("user_mismatch") and elec_bal.get("balance") is not None:
-                    balance = elec_bal["balance"]
-                    logging.info(f"[{user_id}] 从用电量页面 Vue state 补充余额: {balance} 元")
-            except Exception as e:
-                logging.debug(f"[{user_id}] 用电量页面余额获取失败: {e}")
+            enhanced_balance = vue_state.normalize_balance(components)
+            elec_bal = vue_state.normalize_electric_balance(components, expected_user_id=user_id)
+            if not elec_bal.get("user_mismatch") and elec_bal.get("balance") is not None:
+                balance = float(elec_bal["balance"])
+                logging.info(f"[{user_id}] 从用电量页 Vue 获取余额: {balance} 元")
+            bill_tou_data = self._get_bill_detail(driver, user_id, components=components)
 
-        # ---- DOM 方式获取数据 (Vue state 的补充) ----
-        logging.info(f"[{user_id}] 正在获取年度用电数据...")
-        yearly_usage, yearly_charge = self._get_yearly_data(driver)
-        if yearly_usage is None:
-            yearly_usage = vue_yearly_usage
-        if yearly_charge is None:
-            yearly_charge = vue_yearly_charge
+            logging.info(
+                f"[{user_id}] [Vue] 年度={usage_info.get('year')}, "
+                f"月度={len(months_info)} 条, 日用电={len(vue_daily_records)} 条, "
+                f"余额={'有' if balance is not None else '无'}"
+            )
+        except Exception as e:
+            logging.warning(f"[{user_id}] Vue 用电数据提取失败: {e}")
+
+        need_step = bool(user_name and "住宅" in user_name)
+        fetch_payment = os.getenv("FETCH_PAYMENT_RECORDS", "true").strip().lower() in (
+            "1", "true", "yes",
+        )
+        # 用电页取不到余额时回 userAcc；若接着要查阶梯则不必先回用电页
+        if balance is None:
+            logging.info(f"[{user_id}] 用电页无余额，回退账户余额页...")
+            self._goto(driver, BALANCE_URL, menu_hint="账户余额")
+            balance, enhanced_balance = self._fetch_balance(driver, user_id, userid_index)
+            if not need_step:
+                self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
+                if not self._switch_to_user(driver, user_id, userid_index):
+                    logging.warning(
+                        f"[{user_id}] 返回用电量页切换失败, 当前户号={self._get_current_userid(driver) or '未知'}"
+                    )
+            else:
+                logging.info(f"[{user_id}] 余额已取，住宅户接着去阶梯页（跳过回用电页）")
+        if balance is None:
+            logging.error(f"[{user_id}] 获取电费余额失败")
+        else:
+            logging.info(f"[{user_id}] 电费余额: {balance} 元")
+        if user_name:
+            logging.info(f"[{user_id}] 用户名: {user_name}")
+
+        # 阶梯：住宅用户；优先 SPA
+        step_data = None
+        if need_step:
+            step_data = self._get_step_electricity(driver, user_id, user_name, userid_index)
+        elif user_name:
+            logging.info(f"[{user_id}] 非住宅用户({user_name}), 跳过阶梯用电查询")
+
+        # Vue 是否已够后续入库（够则阶梯后不必回用电页）
+        vue_year_ok = vue_yearly_usage is not None and vue_yearly_charge is not None
+        vue_month_ok = vue_months is not None
+        vue_daily_ok = self._vue_daily_enough(vue_daily_records, fetch_days)
+        need_electric_again = (
+            (not vue_year_ok)
+            or (not vue_month_ok)
+            or (self.db is not None and not vue_daily_ok)
+            or (self.db is not None and fetch_payment)
+            or (
+                self.db is None
+                and vue_daily_date is None
+                and vue_daily_usage is None
+            )
+        )
+        if need_step:
+            if need_electric_again:
+                logging.info(f"[{user_id}] 阶梯后需回用电页补 DOM/日用电/交费")
+                self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
+                self._switch_to_user(driver, user_id, userid_index)
+            else:
+                logging.info(f"[{user_id}] 阶梯后 Vue 已齐，跳过回用电页")
+
+        # ---- DOM 兜底：Vue 已齐则跳过（需在用电页）----
+        yearly_usage, yearly_charge = vue_yearly_usage, vue_yearly_charge
+        if yearly_usage is None or yearly_charge is None:
+            if need_electric_again or not need_step:
+                logging.info(f"[{user_id}] Vue 年度不全，改用 DOM 获取年度用电数据...")
+                dom_yearly_usage, dom_yearly_charge = self._get_yearly_data(driver)
+                if yearly_usage is None:
+                    yearly_usage = dom_yearly_usage
+                if yearly_charge is None:
+                    yearly_charge = dom_yearly_charge
+            else:
+                logging.warning(f"[{user_id}] Vue 年度不全且未回用电页，保留空值")
+        else:
+            logging.info(f"[{user_id}] 使用 Vue state 年度数据，跳过 DOM")
         if yearly_usage is not None:
             logging.info(f"[{user_id}] 年度用电量: {yearly_usage} kWh")
         else:
@@ -1454,44 +1650,55 @@ class DataFetcher:
         else:
             logging.warning(f"[{user_id}] 年度电费获取失败")
 
-        logging.info(f"[{user_id}] 正在获取月度用电数据...")
-        month, month_usage, month_charge = self._get_month_usage(driver)
+        month, month_usage, month_charge = vue_months, vue_month_usages, vue_month_charges
         if month is None:
-            month = vue_months
-            month_usage = vue_month_usages
-            month_charge = vue_month_charges
+            if need_electric_again or not need_step:
+                logging.info(f"[{user_id}] Vue 月度为空，改用 DOM 获取月度用电数据...")
+                month, month_usage, month_charge = self._get_month_usage(driver)
+            else:
+                logging.warning(f"[{user_id}] Vue 月度为空且未回用电页，保留空值")
+        else:
+            logging.info(f"[{user_id}] 使用 Vue state 月度数据，跳过 DOM")
         if month is not None:
             for m in range(len(month)):
                 logging.info(f"[{user_id}] {month[m]}: 用电 {month_usage[m]} kWh, 电费 {month_charge[m]} 元")
         else:
             logging.warning(f"[{user_id}] 月度用电数据获取失败")
 
-        logging.info(f"[{user_id}] 正在获取最近一日用电（Home Assistant 传感器）...")
-        last_daily_date, last_daily_usage = self._get_yesterday_usage(driver, user_id)
-        if last_daily_usage is None:
-            # DOM 失败时使用 Vue state 数据
-            last_daily_date = vue_daily_date
-            last_daily_usage = vue_daily_usage
+        last_daily_date, last_daily_usage = vue_daily_date, vue_daily_usage
+        if last_daily_date is None and last_daily_usage is None:
+            if need_electric_again or not need_step:
+                logging.info(f"[{user_id}] Vue 无最近一日，改用 DOM...")
+                last_daily_date, last_daily_usage = self._get_yesterday_usage(driver, user_id)
+            else:
+                logging.warning(f"[{user_id}] Vue 无最近一日且未回用电页")
+        elif last_daily_date is not None:
+            logging.info(f"[{user_id}] 使用 Vue state 最近一日，跳过 DOM")
         if last_daily_usage is not None:
             logging.info(f"[{user_id}] 最近用电: {last_daily_date} 用电 {last_daily_usage} kWh")
         else:
-            logging.warning(f"[{user_id}] 最近一日用电获取失败 (DOM 和 Vue state 均未获取到)")
-
-        # 尝试获取电费账单明细（月度分时，供 HA 传感器与数据库使用）
-        bill_tou_data = None
-        try:
-            bill_tou_data = self._get_bill_detail(driver, user_id)
-        except Exception as e:
-            logging.warning(f"[{user_id}] 电费账单分时数据获取失败: {e}")
+            logging.warning(f"[{user_id}] 最近一日用电获取失败")
 
         if bill_tou_data:
             if tou_data is None:
                 tou_data = {}
             tou_data["bill_month_tou"] = bill_tou_data
 
-        # 数据库存储：先拉取 N 天日用电，再统一写入
         if self.db is not None:
-            daily_records = self._get_daily_usage_data(driver, user_id)
+            if vue_daily_ok and not need_electric_again:
+                # 种子已够且未回用电页：直接用 Vue 日序列入库，免点 tab
+                daily_records = sorted(
+                    vue_daily_records, key=lambda x: x.get("date", ""), reverse=True
+                )
+                if fetch_days == 7:
+                    daily_records = daily_records[:7]
+                logging.info(
+                    f"[{user_id}] 使用 Vue 日序列入库 ({len(daily_records)} 天)，跳过日 tab"
+                )
+            else:
+                daily_records = self._get_daily_usage_data(
+                    driver, user_id, seed_records=vue_daily_records
+                )
             if daily_records:
                 if tou_data is None:
                     tou_data = {}
@@ -1506,7 +1713,7 @@ class DataFetcher:
                 date_list, usage_list = [], []
 
             payment_records = None
-            if os.getenv("FETCH_PAYMENT_RECORDS", "true").strip().lower() in ("1", "true", "yes"):
+            if fetch_payment:
                 payment_records = self._get_payment_records(driver, user_id, userid_index)
 
             logging.info(f"[{user_id}] 日用电拉取完成，开始写入 {self.db_type.upper()} 数据库")
@@ -1556,7 +1763,9 @@ class DataFetcher:
         try:
             from const import STEP_ELECTRICITY_URL
             logging.info(f"[{user_id}] 住宅用户，开始查询阶梯用电...")
-            driver.get(STEP_ELECTRICITY_URL)
+            # SPA 优先，避免整页重载丢户号；失败再 get（等待仍用原 step_wait*2）
+            if not self._navigate_spa(driver, STEP_ELECTRICITY_URL, menu_hint="阶梯"):
+                driver.get(STEP_ELECTRICITY_URL)
             time.sleep(self._step_wait * 2)
 
             current = self._get_current_userid(driver)
@@ -1568,10 +1777,12 @@ class DataFetcher:
             else:
                 logging.info(f"[{user_id}] 阶梯页户号已正确, 无需切换")
 
-            self._wait_step_data_loaded(driver)
-            step_data = self._extract_step_data_from_dom(driver)
+            self._wait_step_data_loaded(driver, expected_user_id=user_id)
+            step_data = self._extract_step_data_vue_first(driver, user_id)
             if step_data:
                 step_data["user_name"] = user_name
+                # 入库主键用当前自然月（与既有 DOM 路径一致），页面统计月仅作日志参考
+                step_data["year_month"] = datetime.now().strftime("%Y-%m")
                 logging.info(f"[{user_id}] 阶梯用电: {step_data.get('year_month')}, "
                              f"一阶已用={step_data.get('used_step1')}kWh, "
                              f"一阶剩余={step_data.get('remain_step1')}kWh, "
@@ -1581,23 +1792,66 @@ class DataFetcher:
                              f"阶段={step_data.get('step_stage')}")
                 return step_data
 
-            logging.warning(f"[{user_id}] 阶梯用电数据获取失败 (DOM 未解析到数据)")
+            logging.warning(f"[{user_id}] 阶梯用电数据获取失败 (Vue/DOM 均未解析到数据)")
             return None
         except Exception as e:
             logging.warning(f"[{user_id}] 阶梯用电查询异常: {e}")
             return None
 
-    def _wait_step_data_loaded(self, driver, timeout: int = 20) -> None:
-        """等待阶梯页切换用户后数据刷新"""
+    def _extract_step_data_vue_first(self, driver, user_id: str) -> Optional[dict]:
+        """阶梯：优先 Vue(userD/stepObj)，缺字段才 DOM；Vue 已够用则不去 DOM。"""
+        try:
+            components = vue_state.selected_vue_data(driver)
+            vue_step = vue_state.normalize_step(components, expected_user_id=user_id)
+            if vue_step and (
+                (vue_step.get("used_step1") or 0) > 0
+                or (vue_step.get("remain_step1") or 0) > 0
+                or (vue_step.get("total_usage") or 0) > 0
+            ):
+                logging.info(f"[{user_id}] 使用 Vue state 阶梯数据，跳过 DOM")
+                return vue_step
+        except Exception as e:
+            logging.debug(f"[{user_id}] Vue 阶梯提取失败: {e}")
+
+        logging.info(f"[{user_id}] Vue 阶梯不全，改用 DOM...")
+        return self._extract_step_data_from_dom(driver)
+
+    def _wait_step_data_loaded(self, driver, timeout: int = 20, expected_user_id: str = "") -> None:
+        """等待阶梯页切换用户后数据刷新（Vue userD / DOM njt 任一有数即可）。"""
+        expect = str(expected_user_id or "").strip()
+
         def _loaded(d):
             return d.execute_script("""
+                const expect = arguments[0] || '';
                 const tips = document.querySelector('.jietilist .tips');
                 if (tips && tips.offsetParent !== null) return true;
+                // Vue：户号已切到目标且 oneLevelPq 有值（避免切户残留 / 充电桩误判）
+                const root = document.querySelector('#app') && document.querySelector('#app').__vue__;
+                const seen = new Set();
+                let vueOk = false;
+                const scan = (vm) => {
+                  if (!vm || seen.has(vm) || vueOk) return;
+                  seen.add(vm);
+                  const bag = vm.$data || {};
+                  if (bag.stepObj && typeof bag.stepObj === 'object') {
+                    const cons = String(bag.stepObj.consNo || bag.selectValue || '');
+                    if (expect && cons && cons !== expect) return;
+                    const one = String(bag.stepObj.oneLevelPq || '').trim();
+                    if (!one || one === '-' || one === '—') return;
+                    const u1 = parseFloat(bag.userD && bag.userD.userOne);
+                    const r1 = parseFloat(bag.stepObj.firstBalPq);
+                    const ty = parseFloat(bag.stepObj.totalYearPq);
+                    if ((u1 > 0) || (r1 > 0) || (ty > 0) || parseFloat(one) > 0) vueOk = true;
+                  }
+                  (vm.$children || []).forEach(scan);
+                };
+                if (root) scan(root);
+                if (vueOk) return true;
                 const el = document.querySelector('.jietilist .njt1sydl');
                 if (!el) return false;
                 const n = parseFloat((el.innerText || el.textContent || '0').replace(/[^0-9.]/g, '')) || 0;
                 return n > 0;
-            """)
+            """, expect)
 
         try:
             WebDriverWait(driver, timeout).until(_loaded)
@@ -1708,18 +1962,37 @@ class DataFetcher:
                 logging.warning("阶梯用电页面电量数据均为 0")
                 return None
 
-            data["year_month"] = datetime.now().strftime("%Y-%m")
-            # 主键 (user_id, year_month)：每月一条，跨月自动新增行，旧月保留为历史快照
+            # year_month 由调用方统一写入（与 Vue 路径一致）
             return data
         except Exception as e:
             logging.warning(f"DOM 提取阶梯用电数据失败: {e}")
             return None
 
     def _get_user_ids(self, driver):
-        """获取用户 ID 列表。优先从 el-dropdown 获取（余额页面），
-        失败则从 el-select 获取（用电量页面），最后从页面源码正则匹配。
-        同时收集用户名映射（从下拉选项文本中提取）。"""
+        """获取用户 ID 列表。优先 Vue dataLists，失败再 el-dropdown / el-select / 源码正则。
+        同时收集用户名映射。"""
         try:
+            # 方式零：Vue dataLists（余额/用电/阶梯页均常见，免点开下拉）
+            try:
+                components = vue_state.selected_vue_data(driver)
+                vue_users = vue_state.normalize_user_list(components)
+                if vue_users:
+                    userid_list = []
+                    for item in vue_users:
+                        uid = item["user_id"]
+                        userid_list.append(uid)
+                        name = (item.get("user_name") or "").strip()
+                        label = (item.get("label") or name or uid).strip()
+                        if label:
+                            self._option_label_map[uid] = label
+                        if name and uid not in self._user_name_map:
+                            self._user_name_map[uid] = name
+                            logging.info(f"从 Vue dataLists 获取到用户名: {uid} -> {name}")
+                    logging.info(f"从 Vue dataLists 获取到 {len(userid_list)} 个用户: {userid_list}")
+                    return userid_list
+            except Exception as e:
+                logging.debug(f"Vue dataLists 获取户号失败, 尝试 DOM: {e}")
+
             # 方式一：经典方式 - 从 el-dropdown 下拉框获取
             time.sleep(self._step_wait)
             dropdowns = driver.find_elements(By.CLASS_NAME, 'el-dropdown')
@@ -1933,57 +2206,96 @@ class DataFetcher:
             logging.error(f"获取月度数据失败: {e}")
             return None,None,None
 
-    # 增加获取每日用电量的函数
-    def _get_daily_usage_data(self, driver, user_id=""):
-        """获取每日用电量完整记录（含峰谷分时），返回 dict 列表"""
+    def _daily_has_tou(self, row: dict) -> bool:
+        """判断单日记录是否已带谷/平/峰/尖。"""
+        return sum(row.get(k, 0) or 0 for k in ("valley_usage", "flat_usage", "peak_usage", "tip_usage")) > 0
+
+    def _vue_daily_enough(self, records: list, fetch_days: int) -> bool:
+        """判断 Vue 日序列是否已够用（含分时则不必再点 tab / 展开 DOM）。"""
+        if not records:
+            return False
+        need = 25 if fetch_days == 30 else min(7, fetch_days)
+        if len(records) < need:
+            return False
+        # 至少一半有用电量的天带分时，视为 Vue 已齐
+        positive = [r for r in records if (r.get("total_usage") or 0) > 0]
+        if not positive:
+            return True
+        with_tou = sum(1 for r in positive if self._daily_has_tou(r))
+        return with_tou >= max(1, len(positive) // 2)
+
+    def _read_vue_daily_map(self, driver, fetch_days: int) -> dict:
+        """从当前页 Vue 读日用电 map。"""
+        records_by_date = {}
+        components = vue_state.selected_vue_data(driver)
+        usage_info = vue_state.normalize_usage(components, fetch_days=fetch_days)
+        for row in usage_info.get("daily", []):
+            if row.get("date"):
+                records_by_date[row["date"]] = dict(row)
+        return records_by_date
+
+    def _get_daily_usage_data(self, driver, user_id="", seed_records: list | None = None):
+        """获取每日用电量（含峰谷分时）。优先 Vue，不足才点日 tab / 近30天。"""
         fetch_days = int(os.getenv("DAILY_FETCH_DAYS", 30))
         if fetch_days not in (7, 30):
             fetch_days = 7
 
         try:
-            logging.info(f"[{user_id}] 正在获取每日用电量数据 (最近 {fetch_days} 天)")
-            self._click_button(driver, By.XPATH, "//div[@class='el-tabs__nav is-top']/div[@id='tab-second']")
-            time.sleep(self._step_wait * 3)
+            logging.info(f"[{user_id}] 正在获取每日用电量数据 (最近 {fetch_days} 天，Vue 优先)")
+            records_by_date = {
+                r["date"]: dict(r)
+                for r in (seed_records or [])
+                if isinstance(r, dict) and r.get("date")
+            }
+            if records_by_date:
+                logging.info(f"[{user_id}] [Vue种子] 已有 {len(records_by_date)} 天日用电")
 
-            if fetch_days == 30:
-                self._click_30day_radio(driver)
-                time.sleep(self._step_wait * 4)
-                self._scroll_table_to_load_all(driver)
+            # 7 天：月度页 sevenEleList 通常已够，无需点日 tab
+            if fetch_days == 7 and self._vue_daily_enough(list(records_by_date.values()), fetch_days):
+                logging.info(f"[{user_id}] Vue 7 天序列已够且含分时，跳过日 tab / DOM")
             else:
-                self._click_7day_radio(driver)
-                time.sleep(self._step_wait * 2)
+                need_click = not self._vue_daily_enough(list(records_by_date.values()), fetch_days)
+                if need_click:
+                    logging.info(f"[{user_id}] Vue 日序列不足，切换日用电 tab...")
+                    self._click_button(
+                        driver, By.XPATH,
+                        "//div[@class='el-tabs__nav is-top']/div[@id='tab-second']",
+                    )
+                    time.sleep(max(2, min(self._step_wait * 2, 6)))
+                    if fetch_days == 30:
+                        self._click_30day_radio(driver)
+                        time.sleep(max(2, min(self._step_wait * 3, 8)))
+                        self._scroll_table_to_load_all(driver)
+                    else:
+                        self._click_7day_radio(driver)
+                        time.sleep(max(1, min(self._step_wait, 3)))
 
-            records_by_date = {}
+                    try:
+                        refreshed = self._read_vue_daily_map(driver, fetch_days)
+                        records_by_date.update(refreshed)
+                        logging.info(f"[{user_id}] [Vue刷新] 日用电 {len(records_by_date)} 天")
+                    except Exception as e:
+                        logging.warning(f"[{user_id}] Vue 刷新日用电失败: {e}")
 
-            # Vue state 获取总用量和分时（30天模式优先 thirtyEleList）
-            try:
-                components = vue_state.selected_vue_data(driver)
-                usage_info = vue_state.normalize_usage(components, fetch_days=fetch_days)
-                for row in usage_info.get("daily", []):
-                    if row.get("date"):
-                        records_by_date[row["date"]] = dict(row)
-                if records_by_date:
-                    logging.info(f"[{user_id}] [Vue state] 获取 {len(records_by_date)} 天日用电数据")
-            except Exception as e:
-                logging.warning(f"[{user_id}] Vue state 日用电获取失败: {e}")
-
-            # DOM 表格展开行获取峰谷分时（仅补全 Vue state 缺失分时的日期）
+            # 仅补 Vue 缺分时的日期，不再对已齐的 7 天强行 DOM 展开
             dates_need_tou = {
                 d for d, r in records_by_date.items()
-                if (r.get("total_usage") or 0) > 0
-                and sum(r.get(k, 0) or 0 for k in ("valley_usage", "flat_usage", "peak_usage", "tip_usage")) == 0
+                if (r.get("total_usage") or 0) > 0 and not self._daily_has_tou(r)
             }
             if dates_need_tou:
-                logging.info(f"[{user_id}] 有 {len(dates_need_tou)} 天缺少峰谷分时, 尝试 DOM 展开行补全...")
+                logging.info(f"[{user_id}] 有 {len(dates_need_tou)} 天缺分时，DOM 展开补全...")
+                # 确保已在日 tab，否则展开行找不到
+                try:
+                    self._click_button(
+                        driver, By.XPATH,
+                        "//div[@class='el-tabs__nav is-top']/div[@id='tab-second']",
+                    )
+                    time.sleep(max(1, min(self._step_wait, 3)))
+                except Exception:
+                    pass
                 dom_records = self._extract_daily_tou_from_dom(driver, target_dates=dates_need_tou)
-            elif fetch_days == 7 and records_by_date:
-                logging.info(f"[{user_id}] 7天模式, 通过 DOM 展开行获取峰谷分时...")
-                dom_records = self._extract_daily_tou_from_dom(driver)
-            else:
-                dom_records = []
-            if dom_records:
                 merged = 0
-                for row in dom_records:
+                for row in dom_records or []:
                     date = row.get("date")
                     if not date:
                         continue
@@ -1994,10 +2306,12 @@ class DataFetcher:
                             merged_row[k] = row[k]
                     if row.get("total_usage") is not None:
                         merged_row["total_usage"] = row["total_usage"]
-                    if any(row.get(k, 0) > 0 for k in ("valley_usage", "flat_usage", "peak_usage", "tip_usage")):
+                    if self._daily_has_tou(row):
                         merged += 1
                     records_by_date[date] = merged_row
-                logging.info(f"[{user_id}] [DOM展开行] 获取 {len(dom_records)} 天, 其中 {merged} 天含峰谷分时")
+                logging.info(
+                    f"[{user_id}] [DOM展开行] {len(dom_records or [])} 天, 其中 {merged} 天含分时"
+                )
 
             if not records_by_date:
                 date, usages = self._extract_daily_table_data(driver)
@@ -2009,11 +2323,17 @@ class DataFetcher:
                         "peak_usage": 0.0, "tip_usage": 0.0,
                     }
 
-            daily_records = sorted(records_by_date.values(), key=lambda x: x.get("date", ""), reverse=True)
+            daily_records = sorted(
+                records_by_date.values(), key=lambda x: x.get("date", ""), reverse=True
+            )
+            if fetch_days == 7:
+                daily_records = daily_records[:7]
             for d in daily_records:
-                logging.info(f"  [每日用电] {d.get('date')}: 总={d.get('total_usage')}kWh, "
-                             f"谷={d.get('valley_usage', 0)}, 平={d.get('flat_usage', 0)}, "
-                             f"峰={d.get('peak_usage', 0)}, 尖={d.get('tip_usage', 0)}")
+                logging.info(
+                    f"  [每日用电] {d.get('date')}: 总={d.get('total_usage')}kWh, "
+                    f"谷={d.get('valley_usage', 0)}, 平={d.get('flat_usage', 0)}, "
+                    f"峰={d.get('peak_usage', 0)}, 尖={d.get('tip_usage', 0)}"
+                )
             logging.info(f"[{user_id}] 每日用电量共 {len(daily_records)} 条")
             return daily_records
         except Exception as e:
@@ -2235,12 +2555,12 @@ class DataFetcher:
             logging.warning(f"获取展开行分时电量失败: {e}")
         return tou_rows
 
-    def _get_bill_detail(self, driver, user_id):
-        """从用电量页面通过 Vue state 获取月度分时电量"""
+    def _get_bill_detail(self, driver, user_id, components=None):
+        """从用电量页面通过 Vue state 获取月度分时电量；可复用已扫描的 components。"""
         logging.info(f"[{user_id}] 尝试从当前页面获取电费账单分时数据...")
         try:
-            # 不再跳转到 403 的 BILL_SUMMARY_URL, 直接从当前页面提取
-            components = vue_state.selected_vue_data(driver)
+            if components is None:
+                components = vue_state.selected_vue_data(driver)
             bill = vue_state.normalize_bill_detail(components)
             if bill.get("month"):
                 logging.info(f"[{user_id}] 账单分时数据: {bill['month']}, "
@@ -2275,7 +2595,8 @@ class DataFetcher:
             logging.info(f"[{user_id}] 开始查询交费记录...")
             latest = self._peek_latest_payment_date(user_id)
 
-            driver.get(PAYMENT_RECORD_URL)
+            if not self._navigate_spa(driver, PAYMENT_RECORD_URL, menu_hint="交费记录"):
+                driver.get(PAYMENT_RECORD_URL)
             time.sleep(self._step_wait * 2)
 
             current = self._get_current_userid(driver)
