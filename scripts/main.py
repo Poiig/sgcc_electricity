@@ -98,13 +98,22 @@ def main():
     parsed_time = datetime.strptime(JOB_START_TIME, "%H:%M") + timedelta(minutes=random_delay_minutes)
     logging.info(f"登录账号: {PHONE_NUMBER}，每天 {parsed_time.strftime('%H:%M')} 定时同步")
 
-    # 添加随机延迟
-    next_run_time = parsed_time + timedelta(hours=12)
+    # 每天同步次数：1 或 2（默认 2，第二次在开始时间 +12 小时）；其他值按默认处理
+    job_times_raw = os.getenv("JOB_TIMES_PER_DAY", "2").strip().strip('"').strip("'") or "2"
+    if job_times_raw not in ("1", "2"):
+        logging.warning("JOB_TIMES_PER_DAY=%s 无效（仅支持 1 或 2），已按默认 2 次处理", job_times_raw)
+        job_times_raw = "2"
+    job_times_per_day = int(job_times_raw)
 
-    logging.info(f"定时任务已注册，每天 {parsed_time.strftime('%H:%M')} 和 {next_run_time.strftime('%H:%M')} 各执行一次")
     schedule.every().day.at(parsed_time.strftime("%H:%M")).do(run_task, fetcher)
-    schedule.every().day.at(next_run_time.strftime("%H:%M")).do(run_task, fetcher)
-    
+    if job_times_per_day == 2:
+        # 添加随机延迟
+        next_run_time = parsed_time + timedelta(hours=12)
+        schedule.every().day.at(next_run_time.strftime("%H:%M")).do(run_task, fetcher)
+        logging.info(f"定时任务已注册，每天 {parsed_time.strftime('%H:%M')} 和 {next_run_time.strftime('%H:%M')} 各执行一次")
+    else:
+        logging.info(f"定时任务已注册，每天 {parsed_time.strftime('%H:%M')} 执行一次")
+
     # 定时从缓存重推 HA 数据，防止 HA 重启后传感器丢失（默认 10 分钟，0=禁用）
     if updator:
         try:

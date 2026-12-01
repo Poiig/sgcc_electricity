@@ -162,7 +162,8 @@ Docker Compose 方式通过 `.env` 文件配置，完整配置项见 `example.en
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `JOB_START_TIME` | `09:30` | 每天同步开始时间（程序会在该时间及 +12 小时各执行一次） |
+| `JOB_START_TIME` | `09:30` | 每天同步开始时间（默认会在该时间及 +12 小时各执行一次） |
+| `JOB_TIMES_PER_DAY` | `2` | 每天定时同步次数：`2`=开始时间及 +12 小时各一次，`1`=只在开始时间执行一次；其他值按 `2` 处理 |
 | `REPUBLISH_INTERVAL_MINUTES` | `10` | 从缓存重推 HA 传感器间隔（分钟），`0` 禁用；INFO 只报成功，明细需 `LOG_LEVEL=DEBUG` |
 | `FETCH_FAIL_ALERT` | `true` | 连续多日抓取失败时告警（企微 Webhook 和/或 `PUSH_TYPE=bark`） |
 | `FETCH_FAIL_ALERT_DAYS` | `2` | 连续失败自然日达到该天数后告警，告警含近期失败原因 |
