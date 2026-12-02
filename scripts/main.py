@@ -69,6 +69,13 @@ def main():
     error_dir = os.path.join(get_data_dir(), 'errors')
     ErrorWatcher.init(root_dir=error_dir)
     logging.info("ErrorWatcher 初始化完成")
+    try:
+        from fetch_lock import clear_stale_fetch_on_startup
+
+        if clear_stale_fetch_on_startup():
+            logging.info("已清除上次遗留的同步锁/状态（避免控制台卡在「同步中」）")
+    except Exception as e:
+        logging.warning(f"启动时清理同步状态失败（非致命）: {e}")
     fetcher = DataFetcher(PHONE_NUMBER, PASSWORD)
 
     # 初始化数据推送方式

@@ -25,6 +25,30 @@ def _state_path() -> str:
     return os.path.join(get_data_dir(), _STATE_FILE)
 
 
+def _lock_holder_alive() -> bool:
+    """锁文件里的 PID 是否仍在跑；容器重启后旧 PID 必失效。"""
+    path = _lock_path()
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            pid = int((f.read() or "").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # 进程存在但无权发信号，仍视为持有者存活
+        return True
+    except OSError:
+        return False
+
+
 def read_fetch_state() -> dict:
     path = _state_path()
     if not os.path.isfile(path):
@@ -32,14 +56,18 @@ def read_fetch_state() -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        # 如果状态是 running，检查是否应该自动重置
-        if data.get("status") == "running" and data.get("started_at"):
-            # lock 文件不存在说明进程已重启，立即重置
+        # running 但锁已死（重启/崩溃）时立刻清掉，避免 UI 卡在「同步中」
+        if data.get("status") == "running":
             lock_path = _lock_path()
             if not os.path.isfile(lock_path):
                 data["status"] = "idle"
+                data["message"] = "上次任务因进程退出已自动重置"
+                write_fetch_state(data)
+            elif not _lock_holder_alive():
+                data["status"] = "idle"
                 data["message"] = "上次任务因容器重启已自动重置"
                 write_fetch_state(data)
+                _release_lock_file()
             elif time.time() - os.path.getmtime(lock_path) > _STALE_SECONDS:
                 data["status"] = "idle"
                 data["message"] = "上次任务已无响应（锁文件超过 10 分钟没有心跳），已自动重置"
@@ -48,6 +76,20 @@ def read_fetch_state() -> dict:
         return data
     except Exception:
         return {"status": "idle", "message": "", "started_at": None, "finished_at": None}
+
+
+def clear_stale_fetch_on_startup() -> bool:
+    """进程启动时清掉上一次遗留的 running/锁，避免控制台一直「同步中」。"""
+    state = read_fetch_state()
+    if state.get("status") == "running" or os.path.isfile(_lock_path()):
+        # read_fetch_state 已按 PID/过期处理；若仍残留锁则强制清
+        if not _lock_holder_alive():
+            _release_lock_file()
+            if state.get("status") == "running":
+                state = {**state, "status": "idle", "message": "启动时已清除遗留同步状态"}
+                write_fetch_state(state)
+            return True
+    return False
 
 
 def write_fetch_state(state: dict) -> None:

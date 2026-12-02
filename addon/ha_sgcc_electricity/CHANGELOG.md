@@ -1,3 +1,7 @@
+## 2.2.8
+
+- 重启后控制台不再卡在「同步中」：按锁文件 PID 判定任务已死则立即重置（需新应用镜像）
+
 ## 2.2.7
 
 - Add-on 默认基础镜像改为 Docker Hub（`poiigzhao/sgcc_electricity:latest`），减轻国内拉 ghcr.io 超时
