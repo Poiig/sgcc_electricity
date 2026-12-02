@@ -1,5 +1,7 @@
 # 快速集成到 Home Assistant 界面
 
+> **Add-on 用户**：版本 ≥ `2.2.0` 启动后侧栏自动有「国家电网」，一般不用看本文。本文仅给 Docker / 本机部署。
+>
 > Home Assistant 2024.4+ 已移除 `panel_iframe`，不再支持 YAML 配置。请按以下步骤通过 UI 操作。
 
 ## 3 步完成

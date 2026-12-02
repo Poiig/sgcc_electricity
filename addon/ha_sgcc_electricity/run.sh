@@ -50,6 +50,9 @@ export MQTT_DEVICE_NAME="$(json_get mqtt_device_name "国家电网电费数据")
 export JOB_START_TIME="$(json_get job_start_time 07:00)"
 export REPUBLISH_INTERVAL_MINUTES="$(json_get republish_interval_minutes 10)"
 export RUN_ON_STARTUP="$(json_get run_on_startup false)"
+export WEB_DASHBOARD="$(json_get web_dashboard true)"
+# 必须与 config.yaml ingress_port 一致；改端口会导致侧栏「应用尚未准备就绪」
+export WEB_DASHBOARD_PORT="8099"
 export CAPTCHA_SOLVER="$(json_get captcha_solver local)"
 export LLM_API_KEY="$(json_get llm_api_key "")"
 export LLM_BASE_URL="$(json_get llm_base_url "https://ark.cn-beijing.volces.com/api/v3")"
@@ -89,11 +92,43 @@ fi
 
 echo "任务开始时间: ${JOB_START_TIME}"
 echo "启动立即抓取: ${RUN_ON_STARTUP}"
+echo "仪表盘: ${WEB_DASHBOARD}  port=${WEB_DASHBOARD_PORT}"
 echo "验证码识别: ${CAPTCHA_SOLVER}"
 echo "数据保留天数: ${DATA_RETENTION_DAYS}"
 echo "每日获取天数: ${DAILY_FETCH_DAYS}"
 echo "数据库类型: ${DB_TYPE}"
 echo "========================================="
+
+# 安装后自动出现在 HA 左侧栏（等同手动打开「在侧边栏中显示」）
+if [[ -n "${SUPERVISOR_TOKEN:-}" ]]; then
+  python3 - <<'PY' || true
+import json
+import os
+import urllib.error
+import urllib.request
+
+token = os.environ.get("SUPERVISOR_TOKEN", "")
+req = urllib.request.Request(
+    "http://supervisor/addons/self/options",
+    data=json.dumps({"ingress_panel": True}).encode("utf-8"),
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    },
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+        print(f"侧栏已自动启用 ingress_panel (HTTP {resp.status}) {body[:120]}")
+except urllib.error.HTTPError as e:
+    print(f"启用侧栏失败 HTTP {e.code}: {e.read()[:200]!r}")
+except Exception as e:
+    print(f"启用侧栏失败: {e}")
+PY
+else
+  echo "无 SUPERVISOR_TOKEN，跳过侧栏自动启用"
+fi
 
 cd /app
 exec python3 scripts/main.py

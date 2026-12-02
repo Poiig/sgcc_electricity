@@ -1,10 +1,22 @@
 # Home Assistant 面板集成指南
 
-将 Web 控制台直接嵌入到 Home Assistant 左侧菜单中，点击即可全屏访问。
+将 Web 控制台放进 Home Assistant 左侧菜单。
 
-## 配置方法（推荐：Webpage 仪表盘）
+## Add-on（推荐：Ingress 侧栏）
 
-Home Assistant 2024.4+ 已移除 `panel_iframe` YAML 配置，改用 **Webpage 仪表盘**。通过 UI 操作即可完成，无需编辑 YAML。
+若使用本仓库的 **Home Assistant Add-on**（版本 ≥ `2.2.0`）：
+
+1. 安装并启动加载项
+2. 侧栏会自动出现 **「国家电网」**（等同打开「在侧边栏中显示」）
+3. 点进去即控制台；**无需**再建 Webpage 仪表盘，也**不要**开 `host_network`
+
+若侧栏没有：确认版本 ≥ `2.2.0` 并已启动；或到加载项详情页手动打开「在侧边栏中显示」。
+
+---
+
+## Docker / 本机（Webpage 仪表盘）
+
+Home Assistant 2024.4+ 已移除 `panel_iframe` YAML 配置，改用 **Webpage 仪表盘**。仅 Docker Compose / 本机部署需要这一步。
 
 ### 配置步骤
 
@@ -56,8 +68,8 @@ HA 地址形如 `http://192.168.x.x:8123`，无 HTTPS。
 |---------|-----|
 | Docker Compose（同网络） | `http://容器名:8080` |
 | Docker Compose（同主机） | `http://host.docker.internal:8080` |
-| Add-on | `http://homeassistant.local:8080` |
 | 同局域网 | `http://内网IP:8080` |
+| Add-on | 请用上方 Ingress 侧栏，不要再填 `:8080` |
 
 ### 场景二：HA 通过 HTTPS 访问（公网 / Nginx 反代）
 

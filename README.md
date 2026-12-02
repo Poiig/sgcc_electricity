@@ -105,7 +105,8 @@
 
 ### 将 Web 控制台嵌入 Home Assistant
 
-通过 HA 的 **Webpage 仪表盘** 功能，可将 Web 控制台直接嵌入左侧菜单。详见 [面板集成指南](docs/HA_PANEL.md) 或 [快速指南](docs/QUICK_PANEL.md)。
+- **Add-on**（≥ `2.2.0`）：启动后侧栏自动出现 **「国家电网」**（Ingress），一般不用再配 Webpage
+- **Docker / 本机**：用 Webpage 仪表盘嵌入，见 [面板集成指南](docs/HA_PANEL.md) 或 [快速指南](docs/QUICK_PANEL.md)
 
 ---
 
@@ -113,12 +114,41 @@
 
 ### 方式一：Home Assistant Add-on（推荐）
 
-1. 进入 `设置` → `加载项` → `加载项商店`
-2. 右上角 `...` → `仓库`，添加：`https://github.com/Poiig/sgcc_electricity`
-3. 刷新页面，找到 **国家电网电费数据获取** 并安装
-4. 切换到 `配置` 标签，填写手机号、密码
-5. 配置推送方式：填写 `hass_url` + `hass_token`（REST API）或 `mqtt_host`（MQTT）
-6. 保存配置，启动 Add-on
+需要本机已配置 [My Home Assistant](https://my.home-assistant.io/)。
+
+**1. 添加仓库**（点徽章会打开 HA「添加仓库」对话框）：
+
+[![添加 Add-on 仓库](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FPoiig%2Fsgcc_electricity)
+
+**2. 打开加载项页**（仓库添加成功后再点）：
+
+[![打开国家电网 Add-on](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=b8c5de17_ha_sgcc_electricity&repository_url=https%3A%2F%2Fgithub.com%2FPoiig%2Fsgcc_electricity)
+
+**3. 安装并配置**
+
+| 选项 | 说明 |
+|------|------|
+| `phone_number` / `password` | 必填，95598 登录账号 |
+| `mqtt_host` | 推荐；填了走 MQTT Discovery |
+| `hass_url` / `hass_token` | 未配 MQTT 时用 REST |
+| `captcha_solver` | 推荐 `llm`（需填 `llm_api_key`）；或 `local` |
+| `web_dashboard` | 是否启用 Ingress 控制台（默认开） |
+
+装好后启动加载项：
+
+- 版本 ≥ `2.2.0` 会**自动**打开侧栏 **「国家电网」**
+- 点进去就是 Web 控制台（用电概览、图表、日志、立即同步）
+- 若侧栏仍没有：确认版本 ≥ `2.2.0` 并已启动；也可在加载项详情页手动打开「在侧边栏中显示」
+
+日志页确认抓取是否成功。**不要**开 `host_network`（会干扰 Ingress）。
+
+徽章打不开时，手动路径：
+
+1. `设置` → `加载项` → `加载项商店` → 右上角 `仓库`
+2. 添加：`https://github.com/Poiig/sgcc_electricity`
+3. 安装 **国家电网电费数据获取**，按上表填写后启动
+
+更细的配置说明见 [addon/ha_sgcc_electricity/README.md](addon/ha_sgcc_electricity/README.md)。Docker 部署若要把控制台嵌进 HA 侧栏，见 [面板集成指南](docs/HA_PANEL.md)。
 
 ### 方式二：Docker Compose
 
