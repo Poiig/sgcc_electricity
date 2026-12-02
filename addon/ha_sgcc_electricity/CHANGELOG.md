@@ -1,3 +1,7 @@
+## 2.2.2
+
+- Add-on 默认基础镜像改为 `ghcr.io/poiig/sgcc_electricity:latest`
+
 ## 2.2.1
 
 - 补充加载项 `icon.png` / `logo.png`（与报表页国网 logo 一致）
