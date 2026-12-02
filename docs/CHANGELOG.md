@@ -13,6 +13,7 @@
 - **户号列表 Vue 优先**：`dataLists.consNo_dst` 免点开 el-dropdown / el-select；失败再 DOM/源码正则
 - **少整页重载**：每户改从用电量页切入（余额/年/月/日/账单一次 Vue）；阶梯/交费优先 SPA 路由；提前过滤 `IGNORE_USER_ID`。未改短 `sleep`/`RETRY_WAIT`（防限流）
 - **导航/切户加速**：SPA 先 `router.push`；URL 未变早停（menu 3s / router 8s，URL 已变则等满 15s），失败再 `driver.get`；切户隐式等待归零、下拉最多等 12s 且可刷新重试；余额后住宅户可直去阶梯；Vue 已齐时阶梯后跳过回用电页
+- **切户稳健**：进入用电/余额页后先等 `.houseNum` 或 Vue `dataLists`；户号短轮询，已是目标户则跳过；下拉未渲染完时轮询而非立刻失败（修 Docker 首户「未找到 el-select」）
 
 ## 2026-11-30
 

@@ -443,6 +443,8 @@ class DataFetcher:
         if not browser_session.is_logged_in_page(driver):
             logging.info("会话复用失败：仍在登录页或未见用户区")
             return []
+        # 登录态有了，但 dataLists / 下拉常晚几秒才出来；先等到户号控件再拉列表
+        self._wait_house_selector(driver, timeout=max(20, self._step_wait * 2))
         try:
             user_ids = self._get_user_ids(driver) or []
         except Exception as exc:
@@ -989,13 +991,14 @@ class DataFetcher:
 
                 # 用电量页可 Vue 取余额+年/月/日，少一次 userAcc 整页加载
                 self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
+                self._wait_house_selector(driver, timeout=max(25, self._step_wait * 2))
                 logging.info(f"正在用电量页面切换到用户 [{user_id}]...")
                 if not self._switch_to_user(driver, user_id, userid_index):
                     logging.warning(f"用户 [{user_id}] 在用电量页切换失败, 跳过")
                     failed_users.append(user_id)
                     continue
 
-                current_userid = self._get_current_userid(driver)
+                current_userid = self._poll_current_userid(driver, timeout=max(5, self._step_wait // 2))
                 if current_userid and current_userid != user_id:
                     logging.warning(
                         f"用电量页户号仍为 {current_userid}, 期望 {user_id}, 跳过该用户"
@@ -1228,6 +1231,54 @@ class DataFetcher:
         driver.get(url)
         time.sleep(self._step_wait)
 
+    def _wait_house_selector(self, driver, timeout: int = 25) -> bool:
+        """等待户号下拉或 Vue dataLists/selectValue 就绪（整页加载后控件常晚于 URL）。"""
+        driver.implicitly_wait(0)
+        try:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                # Vue 已有户号列表或当前户号即可继续
+                try:
+                    ready = driver.execute_script("""
+                        const root = document.querySelector('#app') && document.querySelector('#app').__vue__;
+                        const seen = new Set();
+                        let ok = false;
+                        const take = (vm) => {
+                          if (!vm || seen.has(vm) || ok) return;
+                          seen.add(vm);
+                          const bag = vm.$data || {};
+                          if (Array.isArray(bag.dataLists) && bag.dataLists.length) ok = true;
+                          const sv = String(bag.selectValue || '').trim();
+                          if (/^\\d{10,13}$/.test(sv)) ok = true;
+                          (vm.$children || []).forEach(take);
+                        };
+                        if (root) take(root);
+                        return ok;
+                    """)
+                    if ready:
+                        return True
+                except Exception:
+                    pass
+                if driver.find_elements(By.CSS_SELECTOR, ".houseNum .el-select .el-input__inner"):
+                    return True
+                if driver.find_elements(By.CSS_SELECTOR, ".el-dropdown"):
+                    return True
+                time.sleep(0.5)
+            logging.warning("等待户号选择器超时 (%ss)", timeout)
+            return False
+        finally:
+            driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
+
+    def _poll_current_userid(self, driver, timeout: int = 8) -> str:
+        """页面刚打开时 Vue/DOM 可能尚未填户号，短轮询再读。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            uid = self._get_current_userid(driver)
+            if uid:
+                return uid
+            time.sleep(0.5)
+        return self._get_current_userid(driver) or ""
+
     def _set_session_user(self, driver, user_id: str) -> None:
         """尝试将会话中的当前户号写入 storage / Vue state"""
         try:
@@ -1256,7 +1307,8 @@ class DataFetcher:
 
         下拉框偶尔加载不出选项（0 个），此时刷新当前页面重试，最多 SWITCH_USER_ATTEMPTS 次。
         """
-        current = self._get_current_userid(driver)
+        # 刚打开页面时户号常为空，短轮询；已是目标户则免点下拉
+        current = self._poll_current_userid(driver, timeout=max(6, min(self._step_wait, 10)))
         if current == user_id:
             logging.info(f"用户 [{user_id}] 已是当前选中用户, 无需切换")
             self._set_session_user(driver, user_id)
@@ -1270,10 +1322,13 @@ class DataFetcher:
                 )
                 driver.refresh()
                 time.sleep(self._step_wait)
-                if self._get_current_userid(driver) == user_id:
+                self._wait_house_selector(driver, timeout=max(20, self._step_wait * 2))
+                if self._poll_current_userid(driver, timeout=max(5, self._step_wait // 2)) == user_id:
                     logging.info(f"用户 [{user_id}] 已是当前选中用户, 无需切换")
                     self._set_session_user(driver, user_id)
                     return True
+            else:
+                self._wait_house_selector(driver, timeout=max(15, self._step_wait))
             result = self._switch_to_user_once(driver, user_id, userid_index)
             if result is not None:
                 if result:
@@ -1315,7 +1370,16 @@ class DataFetcher:
                 except Exception:
                     pass
 
-            select_inputs = driver.find_elements(By.CSS_SELECTOR, ".houseNum .el-select .el-input__inner")
+            # 控件未渲染完时轮询，避免立刻判定失败后无意义刷新
+            select_inputs = []
+            deadline = time.monotonic() + max(15, self._step_wait)
+            while time.monotonic() < deadline:
+                select_inputs = driver.find_elements(
+                    By.CSS_SELECTOR, ".houseNum .el-select .el-input__inner"
+                )
+                if select_inputs:
+                    break
+                time.sleep(0.5)
             if not select_inputs:
                 logging.warning("未找到 el-select 用户下拉框")
                 return None
@@ -1323,8 +1387,7 @@ class DataFetcher:
             driver.execute_script("arguments[0].click();", select_inputs[0])
             time.sleep(self._step_wait)
             # 选项常只显示户名（如 *凡（住宅）），按 label/户名匹配
-            # 12s：兼顾慢加载；仍远小于隐式 60s。失败由 SWITCH_USER_ATTEMPTS 刷新重试
-            user_options = self._wait_user_options(driver, timeout=12)
+            user_options = self._wait_user_options(driver, timeout=max(12, self._step_wait))
             logging.info(f"用户下拉框共 {len(user_options)} 个用户选项")
             if not user_options:
                 return None
@@ -1974,6 +2037,8 @@ class DataFetcher:
         try:
             # 方式零：Vue dataLists（余额/用电/阶梯页均常见，免点开下拉）
             try:
+                # 刚进页时 dataLists 可能尚未注入，短等再扫
+                self._wait_house_selector(driver, timeout=max(12, self._step_wait))
                 components = vue_state.selected_vue_data(driver)
                 vue_users = vue_state.normalize_user_list(components)
                 if vue_users:
