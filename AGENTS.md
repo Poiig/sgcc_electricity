@@ -44,8 +44,8 @@
 
 ## Add-on / 镜像
 
-- Dockerfile：`FROM ghcr.io/poiig/sgcc_electricity:latest`（默认），再叠 `run.sh`
-- **镜像源**：`addon/ha_sgcc_electricity/build.yaml` 的 `build_from`；国内拉不动 GHCR 时可改南大 / Docker Hub / 1ms，保存后在加载项页「重建」。HA 选项页改不了 `FROM`
+- Dockerfile：`FROM docker.io/poiigzhao/sgcc_electricity:latest`（默认），再叠 `run.sh`
+- **镜像源**：`addon/ha_sgcc_electricity/build.yaml` 的 `build_from`（默认 Docker Hub）；可改 GHCR / 南大 / 1ms，保存后在加载项页「重建」。HA 选项页改不了 `FROM`
 - `ingress: true`，`ingress_port: 8099`，仪表盘端口钉死 8099；**不要** `host_network: true`
 - 启动时 Supervisor API 开 `ingress_panel`（侧栏「国家电网」）
 - `run.sh` 从 `/data/options.json` 导出环境变量；**新增配置项必须同时改** `config.yaml`（options + schema）和 `run.sh`，否则配置页没有或运行读不到

@@ -1,3 +1,7 @@
+## 2.2.7
+
+- Add-on 默认基础镜像改为 Docker Hub（`poiigzhao/sgcc_electricity:latest`），减轻国内拉 ghcr.io 超时
+
 ## 2.2.6
 
 - 抓取结束/失败一律关闭浏览器（`finally` + 清理 chromedriver），避免占资源拖到下次任务
