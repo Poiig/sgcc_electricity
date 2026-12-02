@@ -424,6 +424,29 @@ class DataFetcher:
         logging.info("WebDriver 初始化完成")
         return driver
 
+    def _release_driver(self, driver) -> None:
+        """结束或失败时释放浏览器；避免 chromium 占资源拖到下次定时任务。"""
+        if driver is None:
+            return
+        try:
+            ErrorWatcher.instance().set_driver(None)
+        except Exception:
+            pass
+        service = getattr(driver, "service", None)
+        try:
+            driver.quit()
+            logging.info("浏览器已关闭")
+        except Exception as exc:
+            logging.warning("driver.quit 失败: %s", exc)
+        # quit 偶发留 chromedriver 子进程
+        try:
+            proc = getattr(service, "process", None) if service else None
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+
     def _try_reuse_session(self, driver) -> list:
         """尝试恢复会话并验证能拉到户号；成功返回户号列表，失败返回空列表。"""
         if not browser_session.session_reuse_enabled():
@@ -905,165 +928,165 @@ class DataFetcher:
             {"login": 是否登录成功, "error": 失败原因, "ok": [成功的户号], "failed": [失败的户号], "skipped": [跳过的户号]}
         """
 
-        driver = self._get_webdriver()
-        ErrorWatcher.instance().set_driver(driver)
-
-        logging.info("WebDriver 已就绪")
-        # 根据配置选择推送方式，ENABLE_HA_PUSH=false 时跳过 HA 推送
-        enable_ha_push = os.getenv("ENABLE_HA_PUSH", "true").strip().strip('"').strip("'").lower() not in ("false", "0", "no")
-        updator = None
-        if enable_ha_push:
-            mqtt_host = os.getenv("MQTT_HOST", "").strip()
-            if mqtt_host:
-                from mqtt_sensor_updator import MQTTSensorUpdator
-                updator = MQTTSensorUpdator()
-            else:
-                updator = SensorUpdator()
-
-        reused = False
-        user_id_list = []
+        driver = None
         try:
-            user_id_list = self._try_reuse_session(driver)
-            reused = bool(user_id_list)
-            if not reused:
-                self._perform_login(driver)
-                logging.info("登录成功! 当前页面: %s", driver.current_url)
-                browser_session.save_session(driver)
-                driver.get(BALANCE_URL)
-                time.sleep(self._step_wait)
-                logging.info("正在获取用户 ID 列表...")
-                user_id_list = self._get_user_ids(driver)
-            else:
-                browser_session.save_session(driver)
-        except Exception as e:
-            logging.error(
-                f"浏览器异常退出: {e}，剩余重试次数 {self.RETRY_TIMES_LIMIT}")
-            driver.quit()
-            return {"login": False, "error": f"登录失败: {e}", "ok": [], "failed": [], "skipped": []}
+            driver = self._get_webdriver()
+            ErrorWatcher.instance().set_driver(driver)
 
-        if not user_id_list:
-            logging.error("获取用户 ID 列表失败")
-            driver.quit()
-            return {"login": True, "error": "获取用户 ID 列表失败", "ok": [], "failed": [], "skipped": []}
-        ignored = set(self.IGNORE_USER_ID or [])
-        active_users = [uid for uid in user_id_list if uid not in ignored]
-        skipped_users = [uid for uid in user_id_list if uid in ignored]
-        logging.info(
-            "共获取到 %s 个用户: %s；忽略 %s；实际处理 %s（会话=%s）",
-            len(user_id_list),
-            user_id_list,
-            skipped_users,
-            active_users,
-            "复用" if reused else "新登录",
-        )
-        if not reused:
-            time.sleep(self._step_wait)
+            logging.info("WebDriver 已就绪")
+            # 根据配置选择推送方式，ENABLE_HA_PUSH=false 时跳过 HA 推送
+            enable_ha_push = os.getenv("ENABLE_HA_PUSH", "true").strip().strip('"').strip("'").lower() not in ("false", "0", "no")
+            updator = None
+            if enable_ha_push:
+                mqtt_host = os.getenv("MQTT_HOST", "").strip()
+                if mqtt_host:
+                    from mqtt_sensor_updator import MQTTSensorUpdator
+                    updator = MQTTSensorUpdator()
+                else:
+                    updator = SensorUpdator()
 
-        fetch_results = []
-        failed_users = []
-
-        for userid_index, user_id in enumerate(active_users):
-            logging.info(f"===== 开始处理第 {userid_index + 1}/{len(active_users)} 个用户: {user_id} =====")
+            reused = False
+            user_id_list = []
             try:
-                # 仅测交费记录：扫码登录后跳过余额/用电，只跑 paymentRecord
-                only_payment = os.getenv("FETCH_ONLY_PAYMENT", "").strip().lower() in (
-                    "1", "true", "yes",
-                )
-                if only_payment:
-                    logging.info(f"[{user_id}] FETCH_ONLY_PAYMENT=1，仅抓取交费记录")
-                    payment_rows = self._get_payment_records(driver, user_id, userid_index)
-                    if self.db is not None:
-                        if not self.db.connect_user_db(user_id):
-                            logging.error(f"[{user_id}] 数据库连接失败, 交费记录未写入")
-                            failed_users.append(user_id)
-                            continue
-                        try:
-                            user_name = self._user_name_map.get(user_id, "")
-                            self._db_insert(user_id, "用户信息", self.db.upsert_user, user_id, self._username, user_name)
-                            if payment_rows:
-                                n = self.db.insert_payment_records(payment_rows, user_name)
-                                logging.info(f"[{user_id}] 交费记录新写入 {n}/{len(payment_rows)} 条（重复已跳过）")
-                            else:
-                                logging.warning(f"[{user_id}] 未取到交费记录")
+                user_id_list = self._try_reuse_session(driver)
+                reused = bool(user_id_list)
+                if not reused:
+                    self._perform_login(driver)
+                    logging.info("登录成功! 当前页面: %s", driver.current_url)
+                    browser_session.save_session(driver)
+                    driver.get(BALANCE_URL)
+                    time.sleep(self._step_wait)
+                    logging.info("正在获取用户 ID 列表...")
+                    user_id_list = self._get_user_ids(driver)
+                else:
+                    browser_session.save_session(driver)
+            except Exception as e:
+                logging.error(
+                    f"浏览器异常退出: {e}，剩余重试次数 {self.RETRY_TIMES_LIMIT}")
+                return {"login": False, "error": f"登录失败: {e}", "ok": [], "failed": [], "skipped": []}
+
+            if not user_id_list:
+                logging.error("获取用户 ID 列表失败")
+                return {"login": True, "error": "获取用户 ID 列表失败", "ok": [], "failed": [], "skipped": []}
+            ignored = set(self.IGNORE_USER_ID or [])
+            active_users = [uid for uid in user_id_list if uid not in ignored]
+            skipped_users = [uid for uid in user_id_list if uid in ignored]
+            logging.info(
+                "共获取到 %s 个用户: %s；忽略 %s；实际处理 %s（会话=%s）",
+                len(user_id_list),
+                user_id_list,
+                skipped_users,
+                active_users,
+                "复用" if reused else "新登录",
+            )
+            if not reused:
+                time.sleep(self._step_wait)
+
+            fetch_results = []
+            failed_users = []
+
+            for userid_index, user_id in enumerate(active_users):
+                logging.info(f"===== 开始处理第 {userid_index + 1}/{len(active_users)} 个用户: {user_id} =====")
+                try:
+                    # 仅测交费记录：扫码登录后跳过余额/用电，只跑 paymentRecord
+                    only_payment = os.getenv("FETCH_ONLY_PAYMENT", "").strip().lower() in (
+                        "1", "true", "yes",
+                    )
+                    if only_payment:
+                        logging.info(f"[{user_id}] FETCH_ONLY_PAYMENT=1，仅抓取交费记录")
+                        payment_rows = self._get_payment_records(driver, user_id, userid_index)
+                        if self.db is not None:
+                            if not self.db.connect_user_db(user_id):
+                                logging.error(f"[{user_id}] 数据库连接失败, 交费记录未写入")
                                 failed_users.append(user_id)
                                 continue
-                        finally:
-                            self.db.close_connect()
+                            try:
+                                user_name = self._user_name_map.get(user_id, "")
+                                self._db_insert(user_id, "用户信息", self.db.upsert_user, user_id, self._username, user_name)
+                                if payment_rows:
+                                    n = self.db.insert_payment_records(payment_rows, user_name)
+                                    logging.info(f"[{user_id}] 交费记录新写入 {n}/{len(payment_rows)} 条（重复已跳过）")
+                                else:
+                                    logging.warning(f"[{user_id}] 未取到交费记录")
+                                    failed_users.append(user_id)
+                                    continue
+                            finally:
+                                self.db.close_connect()
+                        fetch_results.append({
+                            "user_id": user_id,
+                            "user_name": self._user_name_map.get(user_id, user_id),
+                            "payment_count": len(payment_rows or []),
+                        })
+                        time.sleep(self._step_wait)
+                        continue
+
+                    # 用电量页可 Vue 取余额+年/月/日，少一次 userAcc 整页加载
+                    self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
+                    self._wait_house_selector(driver, timeout=max(25, self._step_wait * 2))
+                    logging.info(f"正在用电量页面切换到用户 [{user_id}]...")
+                    if not self._switch_to_user(driver, user_id, userid_index):
+                        logging.warning(f"用户 [{user_id}] 在用电量页切换失败, 跳过")
+                        failed_users.append(user_id)
+                        continue
+
+                    current_userid = self._poll_current_userid(driver, timeout=max(5, self._step_wait // 2))
+                    if current_userid and current_userid != user_id:
+                        logging.warning(
+                            f"用电量页户号仍为 {current_userid}, 期望 {user_id}, 跳过该用户"
+                        )
+                        failed_users.append(user_id)
+                        continue
+                    logging.info(f"当前用户: {current_userid or user_id}, 开始获取用电数据...")
+                    balance, last_daily_date, last_daily_usage, yearly_charge, yearly_usage, month_charge, month_usage, tou_data, enhanced_balance, step_data, last_month_period = self._get_all_data(driver, user_id, userid_index)
+                    logging.info(f"用户 [{user_id}] 数据获取完成: 余额={balance}CNY, 最近日用电={last_daily_usage}kWh({last_daily_date}), "
+                                 f"年度用电={yearly_usage}kWh, 年度电费={yearly_charge}CNY, 月用电={month_usage}kWh, 月电费={month_charge}CNY")
+                    if updator:
+                        updator.update_one_userid(
+                            user_id, balance, last_daily_date, last_daily_usage,
+                            yearly_charge, yearly_usage, month_charge, month_usage,
+                            tou_data=tou_data, enhanced_balance=enhanced_balance,
+                            step_data=step_data,
+                            user_name=self._user_name_map.get(user_id, ""),
+                        )
                     fetch_results.append({
                         "user_id": user_id,
                         "user_name": self._user_name_map.get(user_id, user_id),
-                        "payment_count": len(payment_rows or []),
+                        "balance": balance,
+                        "last_daily_date": last_daily_date,
+                        "last_daily_usage": last_daily_usage,
+                        "yearly_charge": yearly_charge,
+                        "yearly_usage": yearly_usage,
+                        "month_charge": month_charge,
+                        "month_usage": month_usage,
+                        "last_month_period": last_month_period,
+                        "tou_data": tou_data,
+                        "enhanced_balance": enhanced_balance,
                     })
                     time.sleep(self._step_wait)
-                    continue
-
-                # 用电量页可 Vue 取余额+年/月/日，少一次 userAcc 整页加载
-                self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
-                self._wait_house_selector(driver, timeout=max(25, self._step_wait * 2))
-                logging.info(f"正在用电量页面切换到用户 [{user_id}]...")
-                if not self._switch_to_user(driver, user_id, userid_index):
-                    logging.warning(f"用户 [{user_id}] 在用电量页切换失败, 跳过")
-                    failed_users.append(user_id)
-                    continue
-
-                current_userid = self._poll_current_userid(driver, timeout=max(5, self._step_wait // 2))
-                if current_userid and current_userid != user_id:
-                    logging.warning(
-                        f"用电量页户号仍为 {current_userid}, 期望 {user_id}, 跳过该用户"
+                except Exception as e:
+                    logging.info(
+                        f"用户 {user_id} 数据获取失败: {e}"
+                        + (", 继续处理下一个用户" if userid_index + 1 < len(active_users) else "")
                     )
                     failed_users.append(user_id)
                     continue
-                logging.info(f"当前用户: {current_userid or user_id}, 开始获取用电数据...")
-                balance, last_daily_date, last_daily_usage, yearly_charge, yearly_usage, month_charge, month_usage, tou_data, enhanced_balance, step_data, last_month_period = self._get_all_data(driver, user_id, userid_index)
-                logging.info(f"用户 [{user_id}] 数据获取完成: 余额={balance}CNY, 最近日用电={last_daily_usage}kWh({last_daily_date}), "
-                             f"年度用电={yearly_usage}kWh, 年度电费={yearly_charge}CNY, 月用电={month_usage}kWh, 月电费={month_charge}CNY")
-                if updator:
-                    updator.update_one_userid(
-                        user_id, balance, last_daily_date, last_daily_usage,
-                        yearly_charge, yearly_usage, month_charge, month_usage,
-                        tou_data=tou_data, enhanced_balance=enhanced_balance,
-                        step_data=step_data,
-                        user_name=self._user_name_map.get(user_id, ""),
-                    )
-                fetch_results.append({
-                    "user_id": user_id,
-                    "user_name": self._user_name_map.get(user_id, user_id),
-                    "balance": balance,
-                    "last_daily_date": last_daily_date,
-                    "last_daily_usage": last_daily_usage,
-                    "yearly_charge": yearly_charge,
-                    "yearly_usage": yearly_usage,
-                    "month_charge": month_charge,
-                    "month_usage": month_usage,
-                    "last_month_period": last_month_period,
-                    "tou_data": tou_data,
-                    "enhanced_balance": enhanced_balance,
-                })
-                time.sleep(self._step_wait)
-            except Exception as e:
-                if userid_index + 1 < len(active_users):
-                    logging.info(f"用户 {user_id} 数据获取失败: {e}, 继续处理下一个用户")
-                else:
-                    logging.info(f"用户 {user_id} 数据获取失败: {e}")
-                    logging.info("数据获取完成后关闭浏览器")
-                failed_users.append(user_id)
-                continue
 
-        logging.info("所有用户数据处理完成, 关闭浏览器")
-        try:
-            from notify import push_fetch_summary
-            push_fetch_summary(fetch_results)
-        except Exception as exc:
-            logging.warning("数据汇总推送失败 (非致命): %s", exc)
-        # 整轮结束后再落盘一次，刷新 session cookie / storage TTL
-        if fetch_results:
+            logging.info("所有用户数据处理完成, 准备关闭浏览器")
             try:
-                browser_session.save_session(driver)
+                from notify import push_fetch_summary
+                push_fetch_summary(fetch_results)
             except Exception as exc:
-                logging.warning("结束前保存会话失败 (非致命): %s", exc)
-        driver.quit()
-        return {"login": True, "error": "", "ok": [r["user_id"] for r in fetch_results],
-                "failed": failed_users, "skipped": skipped_users}
+                logging.warning("数据汇总推送失败 (非致命): %s", exc)
+            # 整轮结束后再落盘一次，刷新 session cookie / storage TTL
+            if fetch_results:
+                try:
+                    browser_session.save_session(driver)
+                except Exception as exc:
+                    logging.warning("结束前保存会话失败 (非致命): %s", exc)
+            return {"login": True, "error": "", "ok": [r["user_id"] for r in fetch_results],
+                    "failed": failed_users, "skipped": skipped_users}
+        finally:
+            self._release_driver(driver)
 
 
     def _get_current_userid(self, driver) -> str:

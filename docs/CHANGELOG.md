@@ -4,6 +4,7 @@
 
 ### 修复
 - **会话复用空等**：无 `sgcc_session.json` 时余额页 URL 仍可能像已登录，原先空等户号 20s+12s；现快速失败并改走登录
+- **浏览器未释放**：`fetch()` 用 `finally` 关闭 WebDriver，失败不再占着 chromium 等到下次任务
 
 ### 新增
 - **Add-on Ingress 侧栏**：版本 `2.2.0` 起启动后自动出现「国家电网」入口；控制台走 `ingress_port=8099`，不再依赖 `host_network` / Webpage 仪表盘
