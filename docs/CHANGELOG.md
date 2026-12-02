@@ -2,6 +2,9 @@
 
 ## 2026-12-02
 
+### 修复
+- **会话复用空等**：无 `sgcc_session.json` 时余额页 URL 仍可能像已登录，原先空等户号 20s+12s；现快速失败并改走登录
+
 ### 新增
 - **Add-on Ingress 侧栏**：版本 `2.2.0` 起启动后自动出现「国家电网」入口；控制台走 `ingress_port=8099`，不再依赖 `host_network` / Webpage 仪表盘
 - **Add-on 镜像源**：默认 `ghcr.io`；访问不了时可改 `build.yaml` 用南大 / Docker Hub / 1ms 后重建（`2.2.3`）

@@ -430,7 +430,7 @@ class DataFetcher:
             logging.info("SESSION_REUSE 已关闭，跳过会话复用")
             return []
         logging.info("尝试复用已保存会话（免登录）...")
-        browser_session.restore_session(driver)
+        restored = browser_session.restore_session(driver)
         try:
             driver.get(BALANCE_URL)
             WebDriverWait(driver, min(20, self.DRIVER_IMPLICITY_WAIT_TIME)).until(
@@ -443,10 +443,18 @@ class DataFetcher:
         if not browser_session.is_logged_in_page(driver):
             logging.info("会话复用失败：仍在登录页或未见用户区")
             return []
-        # 登录态有了，但 dataLists / 下拉常晚几秒才出来；先等到户号控件再拉列表
-        self._wait_house_selector(driver, timeout=max(20, self._step_wait * 2))
+        # 无会话文件时只靠 chrome-profile 碰运气；失败要快退，避免空等 20s+12s 再去登录
+        house_timeout = max(20, self._step_wait * 2) if restored else min(8, self._step_wait)
+        if not self._wait_house_selector(driver, timeout=house_timeout):
+            logging.info(
+                "会话复用失败：未见户号控件（restored=%s, wait=%ss），改走登录",
+                restored,
+                house_timeout,
+            )
+            return []
         try:
-            user_ids = self._get_user_ids(driver) or []
+            # 控件已就绪，跳过 _get_user_ids 开头的二次等待
+            user_ids = self._get_user_ids(driver, wait_house=False) or []
         except Exception as exc:
             logging.info("会话复用失败：拉取户号异常: %s", exc)
             return []
@@ -2031,14 +2039,15 @@ class DataFetcher:
             logging.warning(f"DOM 提取阶梯用电数据失败: {e}")
             return None
 
-    def _get_user_ids(self, driver):
+    def _get_user_ids(self, driver, wait_house: bool = True):
         """获取用户 ID 列表。优先 Vue dataLists，失败再 el-dropdown / el-select / 源码正则。
-        同时收集用户名映射。"""
+        同时收集用户名映射。wait_house=False 供会话复用等已等过控件的调用方。"""
         try:
             # 方式零：Vue dataLists（余额/用电/阶梯页均常见，免点开下拉）
             try:
                 # 刚进页时 dataLists 可能尚未注入，短等再扫
-                self._wait_house_selector(driver, timeout=max(12, self._step_wait))
+                if wait_house:
+                    self._wait_house_selector(driver, timeout=max(12, self._step_wait))
                 components = vue_state.selected_vue_data(driver)
                 vue_users = vue_state.normalize_user_list(components)
                 if vue_users:

@@ -157,12 +157,23 @@ def restore_session(driver) -> bool:
 def is_logged_in_page(driver) -> bool:
     """粗判是否已离开登录页。
 
-    登录页本身也有 class=user，不能靠 .user 判断。真正可用性以能拉到户号为准。
+    登录页本身也有 class=user，不能靠 .user 判断。
+    未登录时偶发仍停在 /osgweb/userAcc（无 #login_box、也无户号），不能只看 URL。
+    真正可用性以能拉到户号为准；此处只做快速否决。
     """
     try:
         url = (driver.current_url or "").lower()
         if "/login" in url:
             return False
+        # 登录框还在 = 未登录（含 SPA 未跳转干净）
+        try:
+            if driver.execute_script(
+                "return !!(document.querySelector('#login_box') "
+                "|| document.querySelector('.login_box'))"
+            ):
+                return False
+        except Exception:
+            pass
         # 余额/用电等业务页路径含 osgweb，且不是登录
         return "95598.cn" in url and "/osgweb/" in url
     except Exception:
