@@ -41,8 +41,10 @@ scripts/firefox_driver_download.py
 scripts/login_qr_code.png
 assets/
 ha_addons_doc/
-icon.png
-logo.png
+/icon.png
+/logo.png
+!addon/**/icon.png
+!addon/**/logo.png
 Dockerfile-for-github-action
 DOCS.md
 tests/
