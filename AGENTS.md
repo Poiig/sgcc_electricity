@@ -23,8 +23,10 @@
 
 1. `addon/ha_sgcc_electricity/config.yaml` → `version`（SemVer：大改 MAJOR，功能 MINOR，修 bug PATCH）
 2. `addon/ha_sgcc_electricity/CHANGELOG.md` 顶部条目（Supervisor 只读 **Add-on 目录内** 这份）
-3. 需要新镜像时：改动落在 CI `paths` 内（见下），等 Actions 推完 `latest` 再让用户更新 Add-on / 重建
-4. 根/`docs/CHANGELOG.md` 可记开发向变更；**不能替代** Add-on 目录内 CHANGELOG
+3. 需要新镜像时：改动落在 CI `paths` 内（见下），等 Actions 推完再让用户更新 Add-on / 重建
+4. CI 镜像 tag 与 Add-on 版本对齐：推 `latest`、`{version}`、`v{version}`（读自 `config.yaml`，不再用日期号）
+5. 建议同步打 git tag：`git tag v{version} && git push origin v{version}`（推 `v*` 也会触发发包）
+6. 根/`docs/CHANGELOG.md` 可记开发向变更；**不能替代** Add-on 目录内 CHANGELOG
 
 纯 README / docs / 注释：不要为发版单独升 Add-on 版本，除非用户要求。
 

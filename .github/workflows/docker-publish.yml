@@ -4,8 +4,11 @@ on:
   push:
     branches:
       - master
+    tags:
+      - "v*"
     # 应用镜像只 COPY scripts/；基础镜像看 requirements + Dockerfile.base
     # README / docs / addon / 配置等变更不发包（手动 workflow_dispatch 仍可发）
+    # 注意：paths 对 tag 推送不生效；打 v* 标签会发包
     paths:
       - 'scripts/**'
       - 'requirements.txt'
@@ -17,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '自定义版本号（留空则用当前日期时间如 20260518-2200）'
+        description: '自定义版本号（留空则读 addon/ha_sgcc_electricity/config.yaml 的 version）'
         required: false
         type: string
         default: ''
@@ -54,16 +57,26 @@ jobs:
           REPO_LOWER="$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
           echo "repo_lower=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
 
+          # 版本优先级：手动输入 > git tag(v*) > Add-on config.yaml（与 HA 升级号一致）
           if [ -n "${{ inputs.version }}" ]; then
-            TAG="${{ inputs.version }}"
+            RAW="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW="${GITHUB_REF_NAME}"
           else
-            TAG="$(date +%Y%m%d-%H%M)"
+            RAW="$(grep -E '^version:' addon/ha_sgcc_electricity/config.yaml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          # 镜像 tag：无 v 前缀，与 config.yaml 一致；另打 vX.Y.Z 方便习惯带 v 的人
+          TAG="${RAW#v}"
+          if [ -z "${TAG}" ]; then
+            echo "无法解析版本号" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "tag_v=v${TAG}" >> "$GITHUB_OUTPUT"
           BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
           echo "GHCR 镜像: ghcr.io/${REPO_LOWER}"
-          echo "本次版本: ${TAG}"
+          echo "本次版本: ${TAG}（同时推 latest 与 v${TAG}）"
           echo "构建时间: ${BUILD_DATE}"
 
       - name: Set up QEMU
@@ -95,6 +108,7 @@ jobs:
           tags: |
             ghcr.io/${{ steps.vars.outputs.repo_lower }}:latest
             ghcr.io/${{ steps.vars.outputs.repo_lower }}:${{ steps.vars.outputs.tag }}
+            ghcr.io/${{ steps.vars.outputs.repo_lower }}:${{ steps.vars.outputs.tag_v }}
           build-args: |
             VERSION=${{ steps.vars.outputs.tag }}
             BUILD_DATE=${{ steps.vars.outputs.build_date }}
@@ -111,6 +125,7 @@ jobs:
           tags: |
             docker.io/${{ secrets.DOCKERHUB_USERNAME }}/sgcc_electricity:latest
             docker.io/${{ secrets.DOCKERHUB_USERNAME }}/sgcc_electricity:${{ steps.vars.outputs.tag }}
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/sgcc_electricity:${{ steps.vars.outputs.tag_v }}
           build-args: |
             VERSION=${{ steps.vars.outputs.tag }}
             BUILD_DATE=${{ steps.vars.outputs.build_date }}
@@ -149,10 +164,13 @@ jobs:
             exit 0
           fi
 
-          # 获取所有标签（按更新时间降序），排除 latest 和 base
+          # 获取所有标签（按更新时间降序），排除 latest / base / 当前 semver（含 v 前缀）
+          KEEP_TAG="${{ steps.vars.outputs.tag }}"
+          KEEP_TAG_V="${{ steps.vars.outputs.tag_v }}"
           TAGS=$(curl -s -H "Authorization: JWT ${TOKEN}" \
             "https://hub.docker.com/v2/repositories/${DH_USER}/${REPO}/tags/?page_size=100&ordering=-last_updated" \
-            | jq -r '.results[] | select(.name != "latest" and .name != "base") | .name')
+            | jq -r --arg k "$KEEP_TAG" --arg kv "$KEEP_TAG_V" \
+              '.results[] | select(.name != "latest" and .name != "base" and .name != $k and .name != $kv) | .name')
 
           TOTAL=$(echo "$TAGS" | wc -l)
           echo "Docker Hub 共 ${TOTAL} 个版本标签（不含 latest/base）"
@@ -183,8 +201,9 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| 注册表 | latest | 版本 |" >> "$GITHUB_STEP_SUMMARY"
           echo "|--------|--------|------|" >> "$GITHUB_STEP_SUMMARY"
-          echo "| GHCR | \`ghcr.io/${{ steps.vars.outputs.repo_lower }}:latest\` | \`ghcr.io/${{ steps.vars.outputs.repo_lower }}:${{ steps.vars.outputs.tag }}\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Docker Hub | \`docker.io/${DH_USER}/sgcc_electricity:latest\` | \`docker.io/${DH_USER}/sgcc_electricity:${{ steps.vars.outputs.tag }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| GHCR | \`ghcr.io/${{ steps.vars.outputs.repo_lower }}:latest\` | \`:${{ steps.vars.outputs.tag }}\` / \`:${{ steps.vars.outputs.tag_v }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Docker Hub | \`docker.io/${DH_USER}/sgcc_electricity:latest\` | \`:${{ steps.vars.outputs.tag }}\` / \`:${{ steps.vars.outputs.tag_v }}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "版本与 Add-on \`config.yaml\` 对齐；同时推 \`latest\`。" >> "$GITHUB_STEP_SUMMARY"
           echo "基础镜像: \`docker.io/${DH_USER}/sgcc_electricity:base\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "GHCR / Docker Hub 均保留最近 10 个版本，旧版本自动清理" >> "$GITHUB_STEP_SUMMARY"
+          echo "GHCR / Docker Hub 均保留最近 10 个旧标签，\`latest\` / \`base\` / 当前版本不删" >> "$GITHUB_STEP_SUMMARY"
