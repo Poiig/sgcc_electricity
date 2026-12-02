@@ -4,11 +4,16 @@ on:
   push:
     branches:
       - master
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.gitignore'
-      - 'setup_git_config.sh'
+    # 应用镜像只 COPY scripts/；基础镜像看 requirements + Dockerfile.base
+    # README / docs / addon / 配置等变更不发包（手动 workflow_dispatch 仍可发）
+    paths:
+      - 'scripts/**'
+      - 'requirements.txt'
+      - 'Dockerfile'
+      - 'Dockerfile.base'
+      - '.dockerignore'
+      - '.github/workflows/docker-publish.yml'
+      - '.github/workflows/docker-base.yml'
   workflow_dispatch:
     inputs:
       version:
