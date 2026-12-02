@@ -1,0 +1,9 @@
+# 应用镜像源（多架构 manifest，amd64/aarch64 共用同一 tag）
+# 默认：ghcr.io
+# 国内拉不动时，把下面两行都改成加速地址，保存后在加载项页点「重建」：
+#   ghcr.nju.edu.cn/poiig/sgcc_electricity:latest
+#   docker.io/poiigzhao/sgcc_electricity:latest
+#   docker.1ms.run/poiigzhao/sgcc_electricity:latest
+build_from:
+  aarch64: ghcr.io/poiig/sgcc_electricity:latest
+  amd64: ghcr.io/poiig/sgcc_electricity:latest

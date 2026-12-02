@@ -142,6 +142,8 @@
 
 日志页确认抓取是否成功。**不要**开 `host_network`（会干扰 Ingress）。
 
+构建默认拉 `ghcr.io/poiig/sgcc_electricity:latest`。若环境访问不了 GHCR，编辑加载项里的 `build.yaml`（`build_from` 改成南大 / Docker Hub / 1ms 等）后点「重建」，见 [addon README](addon/ha_sgcc_electricity/README.md#镜像源拉不动-ghcrio-时)。
+
 徽章打不开时，手动路径：
 
 1. `设置` → `加载项` → `加载项商店` → 右上角 `仓库`

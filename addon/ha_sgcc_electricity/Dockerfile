@@ -1,3 +1,4 @@
+# 默认 ghcr.io；实际构建以 build.yaml 的 build_from 为准（可改加速源后重建）
 ARG BUILD_FROM=ghcr.io/poiig/sgcc_electricity:latest
 FROM ${BUILD_FROM}
 

@@ -44,6 +44,17 @@
 
 **不要**开启 `host_network`（会干扰 Ingress 侧栏）。
 
+## 镜像源（拉不动 ghcr.io 时）
+
+默认从 `ghcr.io/poiig/sgcc_electricity:latest` 构建。编辑加载项目录里的 `build.yaml`，把 `build_from` 两行改成其一后点「重建」：
+
+| 源 | 地址 |
+|----|------|
+| GHCR（默认） | `ghcr.io/poiig/sgcc_electricity:latest` |
+| 南大加速 | `ghcr.nju.edu.cn/poiig/sgcc_electricity:latest` |
+| Docker Hub | `docker.io/poiigzhao/sgcc_electricity:latest` |
+| 1ms 加速 | `docker.1ms.run/poiigzhao/sgcc_electricity:latest` |
+
 ## 不想装 Add-on？
 
 Docker Compose / 本机 Python：见仓库根 [README.md](../../README.md)。Docker 部署嵌 HA 侧栏可用 Webpage 仪表盘，见 [HA_PANEL.md](../../docs/HA_PANEL.md)。

@@ -1,3 +1,7 @@
+## 2.2.3
+
+- 新增 `build.yaml`：默认 `ghcr.io`，可改成南大 / Docker Hub / 1ms 加速源后重建
+
 ## 2.2.2
 
 - Add-on 默认基础镜像改为 `ghcr.io/poiig/sgcc_electricity:latest`
