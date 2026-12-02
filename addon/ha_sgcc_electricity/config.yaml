@@ -1,6 +1,6 @@
 name: "国家电网电费数据获取"
 description: "将国家电网 95598 电费、用电量、分时电量数据同步到 Home Assistant（支持 REST API 和 MQTT Discovery）"
-version: "2.2.3"
+version: "2.2.4"
 slug: "ha_sgcc_electricity"
 url: "https://github.com/Poiig/sgcc_electricity"
 arch:
@@ -24,6 +24,18 @@ options:
   ignore_user_id: ""
   user_names: ""
   db_type: "sqlite"
+  db_name: "homeassistant.db"
+  mysql_host: ""
+  mysql_port: 3306
+  mysql_user: ""
+  mysql_password: ""
+  mysql_database: "sgcc"
+  pg_host: ""
+  pg_port: 5432
+  pg_user: ""
+  pg_password: ""
+  pg_database: "sgcc"
+  pg_sslmode: "prefer"
   hass_url: "http://homeassistant:8123/"
   hass_token: ""
   mqtt_host: ""
@@ -67,6 +79,18 @@ schema:
   ignore_user_id: str?
   user_names: str?
   db_type: list(sqlite|mysql|postgresql)
+  db_name: str?
+  mysql_host: str?
+  mysql_port: int(1,65535)?
+  mysql_user: str?
+  mysql_password: password?
+  mysql_database: str?
+  pg_host: str?
+  pg_port: int(1,65535)?
+  pg_user: str?
+  pg_password: password?
+  pg_database: str?
+  pg_sslmode: str?
   hass_url: str
   hass_token: password?
   mqtt_host: str?

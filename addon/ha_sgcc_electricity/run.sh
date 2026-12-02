@@ -37,6 +37,18 @@ export PASSWORD="$(json_get password "")"
 export IGNORE_USER_ID="$(json_get ignore_user_id "")"
 export USER_NAMES="$(json_get user_names "")"
 export DB_TYPE="$(json_get db_type sqlite)"
+export DB_NAME="$(json_get db_name homeassistant.db)"
+export MYSQL_HOST="$(json_get mysql_host "")"
+export MYSQL_PORT="$(json_get mysql_port 3306)"
+export MYSQL_USER="$(json_get mysql_user "")"
+export MYSQL_PASSWORD="$(json_get mysql_password "")"
+export MYSQL_DATABASE="$(json_get mysql_database sgcc)"
+export PG_HOST="$(json_get pg_host "")"
+export PG_PORT="$(json_get pg_port 5432)"
+export PG_USER="$(json_get pg_user "")"
+export PG_PASSWORD="$(json_get pg_password "")"
+export PG_DATABASE="$(json_get pg_database sgcc)"
+export PG_SSLMODE="$(json_get pg_sslmode prefer)"
 export HASS_URL="$(json_get hass_url http://homeassistant:8123/)"
 export HASS_TOKEN="$(json_get hass_token "")"
 export MQTT_HOST="$(json_get mqtt_host "")"
@@ -97,6 +109,13 @@ echo "验证码识别: ${CAPTCHA_SOLVER}"
 echo "数据保留天数: ${DATA_RETENTION_DAYS}"
 echo "每日获取天数: ${DAILY_FETCH_DAYS}"
 echo "数据库类型: ${DB_TYPE}"
+if [[ "${DB_TYPE}" == "mysql" ]]; then
+  echo "MySQL: ${MYSQL_USER}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE}"
+elif [[ "${DB_TYPE}" == "postgresql" ]]; then
+  echo "PostgreSQL: ${PG_USER}@${PG_HOST}:${PG_PORT}/${PG_DATABASE}"
+else
+  echo "SQLite: ${DB_NAME}"
+fi
 echo "========================================="
 
 # 安装后自动出现在 HA 左侧栏（等同手动打开「在侧边栏中显示」）

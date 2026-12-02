@@ -1,3 +1,7 @@
+## 2.2.4
+
+- 配置页补齐数据库连接项：`db_name`、MySQL / PostgreSQL 主机账号等
+
 ## 2.2.3
 
 - 新增 `build.yaml`：默认 `ghcr.io`，可改成南大 / Docker Hub / 1ms 加速源后重建

@@ -31,6 +31,10 @@
 | 选项 | 说明 |
 |------|------|
 | `phone_number` / `password` | 必填，95598 登录账号（仅填 Add-on，勿进仓库） |
+| `db_type` | `sqlite`（默认）/ `mysql` / `postgresql` |
+| `db_name` | SQLite 文件名（默认 `homeassistant.db`，在 `/data`） |
+| `mysql_*` | `mysql` 时填：`mysql_host` / `mysql_port` / `mysql_user` / `mysql_password` / `mysql_database` |
+| `pg_*` | `postgresql` 时填：`pg_host` / `pg_port` / `pg_user` / `pg_password` / `pg_database` / `pg_sslmode` |
 | `mqtt_host` | 推荐；可再填 `mqtt_username` / `mqtt_password` |
 | `hass_url` / `hass_token` | 未配 MQTT 时用 REST |
 | `captcha_solver` | 推荐 `llm`（需 `llm_api_key`）；或 `local` |
