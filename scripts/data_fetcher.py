@@ -62,6 +62,9 @@ class DataFetcher:
             logging.info(f"已从 USER_NAMES 加载 {len(self._user_name_map)} 个户号名称: {self._user_name_map}")
         # 户号 -> 网站下拉框选项原文，切换户号时按原文匹配（USER_NAMES 的自定义名称不会出现在下拉框里）
         self._option_label_map = {}
+        # SPA 连续失败后本轮禁用，避免每次导航白等 8s
+        self._spa_fail_streak = 0
+        self._spa_disabled = False
         # 本地运行用更短的步骤等待
         self._step_wait = 2 if 'PYTHON_IN_DOCKER' not in os.environ else self.RETRY_WAIT_TIME_OFFSET_UNIT
         logging.info(f"数据抓取器初始化完成: 用户={username}, 步骤等待={self._step_wait}s, "
@@ -1154,26 +1157,61 @@ class DataFetcher:
             driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
         return ""
 
+    def _mark_spa_result(self, ok: bool) -> None:
+        """记录 SPA 成败；连续失败则本轮禁用，避免反复白等。"""
+        if ok:
+            self._spa_fail_streak = 0
+            return
+        self._spa_fail_streak += 1
+        if not self._spa_disabled and self._spa_fail_streak >= 2:
+            self._spa_disabled = True
+            logging.info("SPA 连续失败，本轮后续直接 driver.get（跳过 router/菜单尝试）")
+
     def _navigate_spa(self, driver, url: str, timeout: int = 15, menu_hint: str = "") -> str:
         """SPA 路由跳转，尽量保留当前户号，避免整页 driver.get 重载。
 
         成功返回方式标记；失败返回空字符串，由调用方 _goto 再 driver.get。
-        早停策略（URL 相对起点一直不变才算停滞）：
-        - menu-hint/menu-href：3s（多为误点，再等也没用）
-        - router-*：8s（给慢网/异步 push 留余量，仍短于满 timeout）
-        URL 一旦变化但尚未落到目标 page_key，重置停滞计数并等到满 timeout。
+        有 menu_hint 时先点侧栏（router.push 常空转却挡掉菜单）；
+        早停：menu 3s / router 8s；URL 有变化则等满 timeout。
         """
+        if self._spa_disabled:
+            return ""
         path = url.replace("https://95598.cn", "").split("?")[0]
         page_key = path.rstrip("/").split("/")[-1]
         if page_key and page_key in (driver.current_url or ""):
             logging.info(f"已在目标页 {page_key}，跳过导航")
             return "already"
         start_url = driver.current_url or ""
+        # 有菜单文案时先点侧栏：站点常有 $router 但 push 不改 URL，会挡住菜单路径
         script = """
         const path = arguments[0];
         const pageKey = arguments[1];
         const menuHint = arguments[2] || '';
         const matchText = (el) => ((el.innerText || el.textContent || '') + '').trim();
+        const clickMenu = () => {
+          if (menuHint) {
+            const re = new RegExp(menuHint);
+            const scopes = [
+              document.querySelector('.el-menu'),
+              document.querySelector('.el-aside'),
+              document.querySelector('nav'),
+              document.querySelector('.sidebar'),
+              document.querySelector('#app'),
+            ].filter(Boolean);
+            const pools = scopes.length
+              ? scopes.flatMap(s => Array.from(s.querySelectorAll('a, li, span, strong')))
+              : Array.from(document.querySelectorAll('a, li'));
+            const el = pools.find(e => e.offsetParent !== null && re.test(matchText(e)) && matchText(e).length < 40);
+            if (el) { el.click(); return 'menu-hint'; }
+          }
+          const link = document.querySelector('a[href*="' + pageKey + '"]');
+          if (link) { link.click(); return 'menu-href'; }
+          return '';
+        };
+        if (menuHint) {
+          const m = clickMenu();
+          if (m) return m;
+        }
         const findRouter = () => {
           const app = document.querySelector('#app');
           if (app && app.__vue__ && app.__vue__.$router) return app.__vue__.$router;
@@ -1199,32 +1237,12 @@ class DataFetcher:
             try { router.push({ path: p }); return 'router-obj:' + p; } catch (e) {}
           }
         }
-        const clickMenu = () => {
-          if (menuHint) {
-            const re = new RegExp(menuHint);
-            // 收窄到侧栏/导航，避免扫全页误点
-            const scopes = [
-              document.querySelector('.el-menu'),
-              document.querySelector('.el-aside'),
-              document.querySelector('nav'),
-              document.querySelector('.sidebar'),
-              document.querySelector('#app'),
-            ].filter(Boolean);
-            const pools = scopes.length
-              ? scopes.flatMap(s => Array.from(s.querySelectorAll('a, li, span, strong')))
-              : Array.from(document.querySelectorAll('a, li'));
-            const el = pools.find(e => e.offsetParent !== null && re.test(matchText(e)) && matchText(e).length < 40);
-            if (el) { el.click(); return 'menu-hint'; }
-          }
-          const link = document.querySelector('a[href*="' + pageKey + '"]');
-          if (link) { link.click(); return 'menu-href'; }
-          return '';
-        };
         return clickMenu() || 'fail';
         """
         try:
             method = driver.execute_script(script, path, page_key, menu_hint) or "unknown"
             if method == "fail":
+                self._mark_spa_result(False)
                 return ""
             # 误点早停短；router 可能慢成功，多等一会；URL 有变化则等满 timeout
             if str(method).startswith("router"):
@@ -1237,6 +1255,7 @@ class DataFetcher:
                 cur = driver.current_url or ""
                 if page_key in cur:
                     logging.info(f"SPA 跳转成功 {path} (方式={method}, 耗时={i + 1}s)")
+                    self._mark_spa_result(True)
                     return method
                 if cur == start_url:
                     stagnant += 1
@@ -1245,6 +1264,7 @@ class DataFetcher:
                             f"SPA 跳转早停 {path} (方式={method}, {stagnant}s URL 未变，"
                             f"阈值={stagnant_limit}s)，将回退 driver.get"
                         )
+                        self._mark_spa_result(False)
                         return ""
                 else:
                     # 已开始跳转但尚未落到目标 path，继续等到满 timeout
@@ -1252,6 +1272,7 @@ class DataFetcher:
             logging.warning(f"SPA 跳转超时 {path} (方式={method})，将回退 driver.get")
         except Exception as e:
             logging.debug(f"SPA 跳转异常 {path}: {e}")
+        self._mark_spa_result(False)
         return ""
 
     def _goto(self, driver, url: str, menu_hint: str = "") -> None:
