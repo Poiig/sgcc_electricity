@@ -62,6 +62,8 @@ class DataFetcher:
             logging.info(f"已从 USER_NAMES 加载 {len(self._user_name_map)} 个户号名称: {self._user_name_map}")
         # 户号 -> 网站下拉框选项原文，切换户号时按原文匹配（USER_NAMES 的自定义名称不会出现在下拉框里）
         self._option_label_map = {}
+        # 网站返回的全部户号顺序（含忽略户）。下拉索引按这个，不按过滤后的处理序号
+        self._user_id_order: list[str] = []
         # SPA 连续失败后本轮禁用，避免每次导航白等 8s
         self._spa_fail_streak = 0
         self._spa_disabled = False
@@ -455,7 +457,21 @@ class DataFetcher:
         if not browser_session.session_reuse_enabled():
             logging.info("SESSION_REUSE 已关闭，跳过会话复用")
             return []
-        logging.info("尝试复用已保存会话（免登录）...")
+        age = browser_session.session_age_seconds()
+        max_age = browser_session.SESSION_REUSE_MAX_AGE_SECONDS
+        if age is None or age > max_age:
+            if age is None:
+                logging.info("会话时间未知或无文件，跳过复用，直接登录")
+            else:
+                logging.info(
+                    "会话已超过 %.0f 分钟（上限 60 分钟），跳过复用，直接登录",
+                    age / 60.0,
+                )
+            return []
+        logging.info(
+            "尝试复用已保存会话（免登录，已保存 %.0f 分钟，上限 60 分钟）...",
+            age / 60.0,
+        )
         restored = browser_session.restore_session(driver)
         try:
             driver.get(BALANCE_URL)
@@ -861,26 +877,7 @@ class DataFetcher:
                 logging.warning("取图失败告警推送异常: %s", exc)
 
         if img_screenshot:
-            from const import get_data_dir
-            qr_path = os.path.join(get_data_dir(), "login_qr_code.png")
-            try:
-                with open(qr_path, "wb") as f:
-                    f.write(img_screenshot)
-                logging.info("二维码已保存到 %s, 请扫描登录", qr_path)
-            except Exception as exc:
-                logging.warning("保存二维码文件失败: %s", exc)
-
-            if push_login_qrcode is not None:
-                try:
-                    # 文字已提前推过，这里只补图片，避免重复 markdown
-                    if push_login_qrcode(img_screenshot, reason=reason, with_text=False):
-                        logging.info("登录二维码已推送到通知渠道")
-                    else:
-                        logging.warning(
-                            "登录二维码推送失败或未配置渠道，请检查 WEWORK_WEBHOOK_URL / PUSH_QRCODE_URL / Bark"
-                        )
-                except Exception as e:
-                    logging.warning("二维码推送失败 (不影响扫码登录): %s", e)
+            self._publish_login_qr(img_screenshot, reason, push_login_qrcode)
         else:
             logging.error("未能获取登录二维码图片，无法推送扫码图")
 
@@ -899,7 +896,14 @@ class DataFetcher:
                 error = self._get_error_message(
                     driver, "//div[@class='sweepCodePic']//div[@class='erwBg']//p"
                 )
-                if error is not None:
+                # 页面码大约一分钟失效。配置的等待更长时，点图片换新码而不是直接失败
+                if error and ("失效" in error or "重新获取" in error):
+                    logging.info("二维码已失效，正在刷新，请扫新码")
+                    fresh = self._refresh_login_qr(driver)
+                    if fresh:
+                        self._publish_login_qr(fresh, reason, push_login_qrcode)
+                    continue
+                if error:
                     logging.error("二维码登录失败: %s", error)
                     return False
             except Exception as exc:
@@ -908,7 +912,49 @@ class DataFetcher:
 
         logging.warning("扫码登录超时, 未在规定时间内完成扫码")
         return False
-        
+
+    def _publish_login_qr(self, img_screenshot: bytes, reason: str, push_login_qrcode) -> None:
+        """落盘并推送当前二维码。失效后必须换新图，否则扫到的是旧码。"""
+        from const import get_data_dir
+        qr_path = os.path.join(get_data_dir(), "login_qr_code.png")
+        try:
+            with open(qr_path, "wb") as f:
+                f.write(img_screenshot)
+            logging.info("二维码已保存到 %s, 请扫描登录", qr_path)
+        except Exception as exc:
+            logging.warning("保存二维码文件失败: %s", exc)
+        if push_login_qrcode is None:
+            return
+        try:
+            if push_login_qrcode(img_screenshot, reason=reason, with_text=False):
+                logging.info("登录二维码已推送到通知渠道")
+            else:
+                logging.warning(
+                    "登录二维码推送失败或未配置渠道，请检查 WEWORK_WEBHOOK_URL / PUSH_QRCODE_URL / Bark"
+                )
+        except Exception as exc:
+            logging.warning("二维码推送失败 (不影响扫码登录): %s", exc)
+
+    def _refresh_login_qr(self, driver) -> Optional[bytes]:
+        """点失效二维码图片，让页面重新出码。"""
+        driver.implicitly_wait(0)
+        try:
+            imgs = driver.find_elements(By.XPATH, "//div[contains(@class,'sweepCode')]//img")
+            for img in imgs:
+                try:
+                    if img.is_displayed():
+                        driver.execute_script("arguments[0].click();", img)
+                        break
+                except Exception:
+                    continue
+            time.sleep(self._step_wait)
+            return self._extract_login_qr_bytes(driver)
+        except Exception as exc:
+            logging.warning("刷新二维码失败: %s", exc)
+            return None
+        finally:
+            driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
+
     @staticmethod
     def _parse_user_names(raw: str) -> dict:
         """解析 USER_NAMES：「户号:名称,户号:名称」，忽略空项和格式不对的项，户号和名称两侧的空格、引号会被去掉。"""
@@ -971,6 +1017,7 @@ class DataFetcher:
             if not user_id_list:
                 logging.error("获取用户 ID 列表失败")
                 return {"login": True, "error": "获取用户 ID 列表失败", "ok": [], "failed": [], "skipped": []}
+            self._user_id_order = list(user_id_list)
             ignored = set(self.IGNORE_USER_ID or [])
             active_users = [uid for uid in user_id_list if uid not in ignored]
             skipped_users = [uid for uid in user_id_list if uid in ignored]
@@ -1093,7 +1140,14 @@ class DataFetcher:
 
 
     def _get_current_userid(self, driver) -> str:
-        """读取当前页面户号：优先 Vue selectValue/cons，再轻量 DOM，最后 page_source。"""
+        """读取当前页面户号：先看得见的户号下拉，再 Vue，最后 DOM / 源码。"""
+        # 布局组件上的 cons 经常停在第一个户号，切户后不会变
+        try:
+            uid = vue_state.read_visible_house_id(driver)
+            if uid:
+                return uid
+        except Exception:
+            pass
         # 方式零：Vue（免拉整页 HTML，也避开隐式等待）
         try:
             uid = driver.execute_script("""
@@ -1393,28 +1447,93 @@ class DataFetcher:
         self._save_debug_snapshot(driver, f"switch_{user_id}")
         return False
 
+    def _house_option_label(self, user_id: str) -> str:
+        """网站下拉上的户名。USER_NAMES 自定义名不会出现在选项里。"""
+        label = (self._option_label_map.get(user_id) or "").strip()
+        if label:
+            return label
+        if user_id not in self._user_names_from_config:
+            return (self._user_name_map.get(user_id) or "").strip()
+        return ""
+
+    def _confirm_house(self, driver, user_id: str) -> bool:
+        """等到可见户号变成目标。剩余时间继续留给页面刷新数据，不把步骤等待改短。"""
+        deadline = time.monotonic() + self._step_wait
+        ok = False
+        while time.monotonic() < deadline:
+            if self._get_current_userid(driver) == user_id:
+                ok = True
+                break
+            time.sleep(0.4)
+        if not ok:
+            return False
+        remain = deadline - time.monotonic()
+        if remain > 0:
+            time.sleep(remain)
+        return True
+
+    def _activate_option(self, driver, opt) -> None:
+        """点 el-option 的组件方法。只 dispatch click 时，Element 往往不改选中值。"""
+        driver.execute_script("""
+            const el = arguments[0];
+            const vm = el && el.__vue__;
+            if (vm && typeof vm.selectOptionClick === 'function') {
+              vm.selectOptionClick();
+              return;
+            }
+            el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: window}));
+            el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true, view: window}));
+            el.click();
+        """, opt)
+
+    def _vue_switch_house(self, driver, user_id: str, label: str) -> bool:
+        result = vue_state.switch_visible_house(driver, user_id, label)
+        if not result or not result.get("ok"):
+            reason = (result or {}).get("reason") or "empty"
+            labels = (result or {}).get("labels")
+            if reason != "empty-options":
+                logging.info("Vue 切户未执行 (%s)%s", reason, f" 选项={labels}" if labels else "")
+            return False
+        if self._confirm_house(driver, user_id):
+            logging.info(
+                "已通过 Vue 切换到用户 [%s] (%s)",
+                user_id,
+                result.get("label") or label or result.get("via"),
+            )
+            return True
+        logging.info(
+            "Vue 切户调用后户号仍是 %s（期望 %s, value=%s）",
+            self._get_current_userid(driver) or "未知",
+            user_id,
+            result.get("value") or "",
+        )
+        return False
+
     def _wait_user_options(self, driver, timeout: int):
-        """等待用户下拉选项出现（调用方已关闭隐式等待）。"""
+        """等待展开后的用户下拉。关掉的副本也挂在 body 上，点它不会改当前户号。"""
         deadline = time.monotonic() + timeout
         while True:
-            # 过滤掉年份选项（如 2024/2025/2026），只保留用户选项
-            options = [
-                o for o in driver.find_elements(By.CSS_SELECTOR, ".el-select-dropdown__item")
-                if not re.match(r"^\d{4}$", self._option_text(driver, o).strip())
-            ]
+            options = []
+            for o in driver.find_elements(By.CSS_SELECTOR, ".el-select-dropdown__item"):
+                try:
+                    if not o.is_displayed():
+                        continue
+                except Exception:
+                    continue
+                if re.match(r"^\d{4}$", self._option_text(driver, o).strip()):
+                    continue
+                options.append(o)
             if options or time.monotonic() >= deadline:
                 return options
             time.sleep(0.5)
 
     def _switch_to_user_once(self, driver, user_id: str, userid_index: int):
         """尝试切换一次。返回 True 成功；False 有选项但没切换成功；None 下拉框没有选项（可重试）。"""
-        # 优先按下拉框选项原文匹配；USER_NAMES 的自定义名称不会出现在下拉框里
-        option_label = self._option_label_map.get(user_id, "")
-        user_name = self._user_name_map.get(user_id, "")
+        label = self._house_option_label(user_id)
+        dropdown_index = vue_state.dropdown_index(self._user_id_order, user_id, userid_index)
 
         driver.implicitly_wait(0)
         try:
-            # 关闭可能挡住页面的确认弹窗（与 _choose_current_userid 一致）
             for btn in driver.find_elements(By.CLASS_NAME, "button_confirm"):
                 try:
                     driver.execute_script("arguments[0].click();", btn)
@@ -1422,7 +1541,17 @@ class DataFetcher:
                 except Exception:
                     pass
 
-            # 控件未渲染完时轮询，避免立刻判定失败后无意义刷新
+            logging.info(
+                "切换 [%s] 前可见户号=%s, 网站户名=%s, 下拉索引=%s",
+                user_id,
+                self._get_current_userid(driver) or "未知",
+                label or "无",
+                dropdown_index,
+            )
+            if self._vue_switch_house(driver, user_id, label):
+                return True
+
+            # options 要等下拉挂上才注册；展开后再走一次 Vue
             select_inputs = []
             deadline = time.monotonic() + max(15, self._step_wait)
             while time.monotonic() < deadline:
@@ -1438,44 +1567,44 @@ class DataFetcher:
 
             driver.execute_script("arguments[0].click();", select_inputs[0])
             time.sleep(self._step_wait)
-            # 选项常只显示户名（如 *凡（住宅）），按 label/户名匹配
+            if self._vue_switch_house(driver, user_id, label):
+                return True
+
             user_options = self._wait_user_options(driver, timeout=max(12, self._step_wait))
-            logging.info(f"用户下拉框共 {len(user_options)} 个用户选项")
+            logging.info(f"用户下拉框共 {len(user_options)} 个可见用户选项")
             if not user_options:
                 return None
 
-            def _match_opt(text: str) -> bool:
-                if user_id in text or user_id in re.findall(r"\b\d{13}\b", text):
-                    return True
-                if option_label and (
-                    text.strip() == option_label.strip() or option_label.strip() in text
-                ):
-                    return True
-                if user_name and user_name in text:
-                    return True
-                return False
-
+            chosen = []
+            seen = set()
             for opt in user_options:
-                text = self._option_text(driver, opt)
-                if not _match_opt(text):
+                if not vue_state.option_is_exact(self._option_text(driver, opt), user_id, label):
                     continue
-                driver.execute_script("arguments[0].click();", opt)
-                time.sleep(self._step_wait)
-                if self._get_current_userid(driver) == user_id:
-                    logging.info(f"已切换到用户 [{user_id}] ({user_name or text})")
+                if opt.id in seen:
+                    continue
+                seen.add(opt.id)
+                chosen.append(opt)
+            if (
+                not chosen
+                and 0 <= dropdown_index < len(user_options)
+                and user_options[dropdown_index].id not in seen
+            ):
+                chosen.append(user_options[dropdown_index])
+
+            for opt in chosen:
+                self._activate_option(driver, opt)
+                if self._confirm_house(driver, user_id):
+                    logging.info(f"已切换到用户 [{user_id}] ({label or self._option_text(driver, opt)})")
                     return True
 
-            if 0 <= userid_index < len(user_options):
-                driver.execute_script("arguments[0].click();", user_options[userid_index])
-                time.sleep(self._step_wait)
-                if self._get_current_userid(driver) == user_id:
-                    logging.info(f"已通过索引 {userid_index} 切换到用户 [{user_id}]")
-                    return True
+            # 新逻辑失败时，回退到原先 DOM 点选（户名包含匹配 / 全量列表索引）
+            if self._switch_to_user_legacy_once(driver, user_id, dropdown_index, label):
+                return True
 
             texts = [self._option_text(driver, o) for o in user_options]
             logging.warning(
                 f"切换用户 [{user_id}] 失败, 当前户号={self._get_current_userid(driver) or '未知'}, "
-                f"索引={userid_index}, 可选: {texts}"
+                f"索引={dropdown_index}, 可选: {texts}"
             )
             return False
         except Exception as e:
@@ -1483,6 +1612,58 @@ class DataFetcher:
             return False
         finally:
             driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
+
+    def _switch_to_user_legacy_once(self, driver, user_id: str, userid_index: int, label: str = "") -> bool:
+        """原先默认切户：打开下拉后按户号/户名包含匹配，再按索引点选。"""
+        user_name = self._user_name_map.get(user_id, "")
+        option_label = (label or self._option_label_map.get(user_id, "") or "").strip()
+
+        options = self._open_user_selector_and_get_options(driver)
+        if not options:
+            select_inputs = driver.find_elements(
+                By.CSS_SELECTOR, ".houseNum .el-select .el-input__inner"
+            )
+            if not select_inputs:
+                logging.info("切户兜底：未找到下拉选项")
+                return False
+            driver.execute_script("arguments[0].click();", select_inputs[0])
+            time.sleep(self._step_wait)
+            options = [
+                o for o in driver.find_elements(By.CSS_SELECTOR, ".el-select-dropdown__item")
+                if not re.match(r"^\d{4}$", self._option_text(driver, o).strip())
+            ]
+        if not options:
+            logging.info("切户兜底：下拉仍无选项")
+            return False
+
+        logging.info("切户兜底：使用原先 DOM 点选，共 %s 个选项", len(options))
+
+        def _legacy_match(text: str) -> bool:
+            if user_id in text or user_id in re.findall(r"\b\d{13}\b", text):
+                return True
+            if option_label and (
+                text.strip() == option_label or option_label in text
+            ):
+                return True
+            if user_name and user_name in text:
+                return True
+            return False
+
+        for opt in options:
+            text = self._option_text(driver, opt)
+            if not _legacy_match(text):
+                continue
+            driver.execute_script("arguments[0].click();", opt)
+            if self._confirm_house(driver, user_id):
+                logging.info("已通过兜底逻辑切换到用户 [%s] (%s)", user_id, text)
+                return True
+
+        if 0 <= userid_index < len(options):
+            driver.execute_script("arguments[0].click();", options[userid_index])
+            if self._confirm_house(driver, user_id):
+                logging.info("已通过兜底索引 %s 切换到用户 [%s]", userid_index, user_id)
+                return True
+        return False
 
     def _save_debug_snapshot(self, driver, name: str) -> None:
         """保存截图和页面源码，便于排查（保存在 data/errors/screenshots/ 下）。"""

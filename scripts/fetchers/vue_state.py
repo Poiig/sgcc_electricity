@@ -582,3 +582,145 @@ def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
         return float(text)
     except (TypeError, ValueError):
         return default
+
+
+def dropdown_index(order: list[str], user_id: str, fallback: int) -> int:
+    """忽略户号仍留在网站下拉里，不能用「实际处理」的序号去点。"""
+    try:
+        return list(order).index(str(user_id))
+    except ValueError:
+        return fallback
+
+
+def option_is_exact(text: str, user_id: str, label: str) -> bool:
+    """户名整段相等。短名包含匹配会同时命中多个带后缀的户名。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if user_id and str(user_id) in t:
+        return True
+    return bool(label) and t == label.strip()
+
+
+# 只认当前看得见的 .houseNum 下拉。整棵组件树里更靠前的 cons/selectValue
+# 经常是布局上的默认户，切户后不更新，会导致第二个户号被判失败。
+_HOUSE_SELECT_SCRIPT = r"""
+const mode = arguments[0];
+const uid = String(arguments[1] || '');
+const name = String(arguments[2] || '').trim();
+const uidRe = /^\d{10,13}$/;
+const plain = (v) => {
+  const s = String(v == null ? '' : v).trim();
+  return uidRe.test(s) ? s : '';
+};
+const visible = (el) => {
+  if (!el) return false;
+  const st = window.getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden') return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+};
+const asSelect = (el) => {
+  const vm = el && el.__vue__;
+  if (vm && typeof vm.handleOptionSelect === 'function') return vm;
+  for (const ch of (vm && vm.$children) || []) {
+    if (typeof ch.handleOptionSelect === 'function') return ch;
+  }
+  return null;
+};
+const optLabel = (o) => String((o && (o.currentLabel || o.label)) || '').trim();
+const nameToId = (sel, label) => {
+  const want = String(label || '').trim();
+  if (!want) return '';
+  let p = sel;
+  for (let i = 0; p && i < 8; i++) {
+    const rows = p.$data && p.$data.dataLists;
+    if (Array.isArray(rows)) {
+      for (const row of rows) {
+        if (!row) continue;
+        const id = plain(row.consNo_dst || row.consNo);
+        const n = String(row.newConsName_dst || row.consName_dst || row.consName || '').trim();
+        if (id && n === want) return id;
+      }
+    }
+    p = p.$parent;
+  }
+  return '';
+};
+const readOne = (sel, el) => {
+  const input = el.querySelector('.el-input__inner');
+  const shown = input ? String(input.value || '').trim() : '';
+  if (shown && !/请选择/.test(shown)) {
+    if (uidRe.test(shown)) return shown;
+    const byShown = nameToId(sel, shown);
+    if (byShown) return byShown;
+  }
+  const opts = sel.options || [];
+  const selected = opts.find(o => o && o.itemSelected);
+  const fromOpt = selected ? plain(selected.value) : '';
+  if (fromOpt) return fromOpt;
+  const direct = plain(sel.value);
+  if (direct) return direct;
+  const bySel = nameToId(sel, (selected && optLabel(selected)) || String(sel.selectedLabel || '').trim());
+  if (bySel) return bySel;
+  let p = sel.$parent;
+  for (let i = 0; p && i < 6; i++) {
+    const bag = p.$data || {};
+    const sv = plain(bag.selectValue);
+    const rows = bag.dataLists;
+    if (sv && Array.isArray(rows) && rows.some(r => plain(r && (r.consNo_dst || r.consNo)) === sv)) {
+      return sv;
+    }
+    p = p.$parent;
+  }
+  return '';
+};
+const hosts = Array.from(document.querySelectorAll('.houseNum .el-select')).filter(visible);
+if (mode === 'read') {
+  for (const host of hosts) {
+    const sel = asSelect(host);
+    if (!sel) continue;
+    const id = readOne(sel, host);
+    if (id) return id;
+  }
+  return '';
+}
+if (!hosts.length) return {ok: false, reason: 'no-house'};
+const host = hosts[0];
+const sel = asSelect(host);
+if (!sel) return {ok: false, reason: 'no-vm'};
+const opts = sel.options || [];
+if (!opts.length) return {ok: false, reason: 'empty-options'};
+let opt = opts.find(o => plain(o.value) === uid || String(o.value || '') === uid);
+if (!opt && name) opt = opts.find(o => optLabel(o) === name);
+if (!opt) return {ok: false, reason: 'no-match', labels: opts.map(optLabel).slice(0, 8)};
+try {
+  sel.handleOptionSelect(opt, true);
+} catch (e) {
+  if (typeof opt.selectOptionClick === 'function') opt.selectOptionClick();
+  else return {ok: false, reason: String(e && e.message || e)};
+}
+return {
+  ok: true,
+  via: 'handleOptionSelect',
+  value: String(sel.value == null ? '' : sel.value),
+  label: optLabel(opt),
+};
+"""
+
+
+def read_visible_house_id(driver) -> str:
+    """读当前看得见的户号下拉，不用组件树上第一个 cons。"""
+    try:
+        return str(driver.execute_script(_HOUSE_SELECT_SCRIPT, "read", "", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def switch_visible_house(driver, user_id: str, label: str) -> dict[str, Any]:
+    """走 el-select 的 handleOptionSelect。下拉 li 的 click 经常换不了 v-model。"""
+    try:
+        result = driver.execute_script(_HOUSE_SELECT_SCRIPT, "switch", user_id, label or "")
+    except Exception as exc:
+        return {"ok": False, "reason": str(exc)}
+    return result or {"ok": False, "reason": "empty"}

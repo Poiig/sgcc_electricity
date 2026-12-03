@@ -92,11 +92,12 @@ README 中提供了 GHCR 和 Docker Hub 的国内加速镜像地址，优先使�
 - 实际执行时间会在设定值 ±10 分钟内随机偏移，避免固定时间点请求
 - 不要设置 `RUN_ON_STARTUP=true` 后反复重启容器
 - 开启会话复用（默认 `SESSION_REUSE=true`）后，会话未过期时可免登录取数，进一步减少登录次数
+- 只复用 **1 小时内** 的 `sgcc_session.json`；超时直接登录，避免空等过期 cookie
 
 ### 会话复用失败 / 总是要重新扫码
 
 - 复用依赖两样东西：`data/chrome-profile/`（浏览器身份，含瑞数/`TDC_itoken`）和 `data/sgcc_session.json`（cookies + local/sessionStorage）
 - **不要**随意删除 profile：删掉等于重养身份，更容易触发验证码或 RK001
-- `sgcc_session.json` 过期或损坏时，本地会回退扫码，Docker 回退 `LOGIN_METHOD`
+- `sgcc_session.json` 超过 1 小时、损坏或拉不到户号时：本地回退扫码，Docker 回退 `LOGIN_METHOD`（账号密码）
 - 关闭复用：`SESSION_REUSE=false`（每次必登录，行为与旧版一致）
 - 上述文件在 `data/` 下，已 gitignore，勿提交到公开仓库

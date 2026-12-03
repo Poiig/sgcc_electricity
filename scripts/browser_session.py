@@ -19,6 +19,10 @@ from const import LOGIN_URL, get_data_dir
 _logger = logging.getLogger(__name__)
 
 
+# 超过此时长不再复用会话，直接登录，避免空等过期 cookie
+SESSION_REUSE_MAX_AGE_SECONDS = 3600
+
+
 def session_reuse_enabled() -> bool:
     """SESSION_REUSE 默认开启；false/0/no 关闭后每次必登录。"""
     return os.getenv("SESSION_REUSE", "true").strip().strip('"').strip("'").lower() not in (
@@ -26,6 +30,37 @@ def session_reuse_enabled() -> bool:
         "0",
         "no",
     )
+
+
+def session_age_seconds() -> Optional[float]:
+    """已保存会话距今多少秒；无文件或解析失败返回 None。"""
+    path = session_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return None
+    epoch = data.get("saved_at_epoch")
+    if isinstance(epoch, (int, float)) and epoch > 0:
+        return max(0.0, time.time() - float(epoch))
+    saved_at = str(data.get("saved_at") or "").strip()
+    if not saved_at:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return max(0.0, time.time() - time.mktime(time.strptime(saved_at, fmt)))
+        except ValueError:
+            continue
+    return None
+
+
+def session_is_fresh() -> bool:
+    """是否在 1 小时复用时限内。"""
+    age = session_age_seconds()
+    if age is None:
+        return False
+    return age <= SESSION_REUSE_MAX_AGE_SECONDS
 
 
 def profile_dir() -> Path:
@@ -80,6 +115,7 @@ def save_session(driver) -> dict[str, Any]:
     path = session_path()
     data = {
         "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "saved_at_epoch": time.time(),
         "cookies": driver.get_cookies(),
         "local": _dump_storage(driver, "localStorage"),
         "session": _dump_storage(driver, "sessionStorage"),
@@ -104,6 +140,16 @@ def restore_session(driver) -> bool:
     path = session_path()
     if not path.exists():
         _logger.info("无已保存会话文件: %s", path)
+        return False
+    age = session_age_seconds()
+    if age is None or age > SESSION_REUSE_MAX_AGE_SECONDS:
+        if age is None:
+            _logger.info("会话时间未知，跳过复用，直接登录")
+        else:
+            _logger.info(
+                "会话已超过 %.0f 分钟（上限 60 分钟），跳过复用，直接登录",
+                age / 60.0,
+            )
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8")) or {}
