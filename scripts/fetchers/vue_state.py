@@ -261,13 +261,35 @@ def normalize_balance(components: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def normalize_usage(components: list[dict[str, Any]], fetch_days: int = 7) -> dict[str, Any]:
+def _usage_owner_id(components: list[dict[str, Any]]) -> str:
+    """用电页 powerData 所在组件上的户号。布局 cons/selectValue 切户后常不更新。"""
+    for component in components:
+        data = component.get("data") or {}
+        if not any(k in data for k in ("powerData", "sevenEleList", "thirtyEleList", "tableData")):
+            continue
+        elec = data.get("electric")
+        if not isinstance(elec, dict):
+            continue
+        uid = str(elec.get("consNo_dst") or elec.get("consNo") or "").strip()
+        if re.fullmatch(r"\d{10,13}", uid):
+            return uid
+    return ""
+
+
+def normalize_usage(
+    components: list[dict[str, Any]], fetch_days: int = 7, expected_user_id: str = ""
+) -> dict[str, Any]:
     """Extract usage data (yearly summary, monthly, daily with TOU) from Vue state.
 
     实测（江苏 95598）：
     - 月度 tab 上已有 powerData.dataInfo / mothEleList，以及 sevenEleList（7 天+分时）
     - 点「近30天」后 thirtyEleList 可能仍为空，sevenEleList / tableData 会扩到约 30 天
+    切户后下拉已变时 powerData 常仍是上一户；user_mismatch 供调用方丢弃。
     """
+    owner_id = _usage_owner_id(components)
+    expected = str(expected_user_id or "").strip()
+    user_mismatch = bool(expected and owner_id and owner_id != expected)
+
     power_data = _first_data_value(components, "powerData") or _first_data_value(components, "tableData_t") or {}
     info = power_data.get("dataInfo") or {}
     month_rows = power_data.get("mothEleList") or _first_data_value(components, "mothData") or []
@@ -313,6 +335,8 @@ def normalize_usage(components: list[dict[str, Any]], fetch_days: int = 7) -> di
         "months": [_normalize_usage_month(row) for row in month_rows if isinstance(row, dict)],
         "daily": daily,
         "raw": power_data,
+        "user_id": owner_id,
+        "user_mismatch": user_mismatch,
     }
 
 

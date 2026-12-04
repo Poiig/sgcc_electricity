@@ -67,6 +67,8 @@ class DataFetcher:
         # SPA 连续失败后本轮禁用，避免每次导航白等 8s
         self._spa_fail_streak = 0
         self._spa_disabled = False
+        # 上一户已采信用电指纹；切户后 Vue powerData 常不刷新
+        self._last_usage_fp = None
         # 本地运行用更短的步骤等待
         self._step_wait = 2 if 'PYTHON_IN_DOCKER' not in os.environ else self.RETRY_WAIT_TIME_OFFSET_UNIT
         logging.info(f"数据抓取器初始化完成: 用户={username}, 步骤等待={self._step_wait}s, "
@@ -1034,6 +1036,7 @@ class DataFetcher:
 
             fetch_results = []
             failed_users = []
+            self._last_usage_fp = None
 
             for userid_index, user_id in enumerate(active_users):
                 logging.info(f"===== 开始处理第 {userid_index + 1}/{len(active_users)} 个用户: {user_id} =====")
@@ -1806,6 +1809,81 @@ class DataFetcher:
             logging.info(f"[{user_id}] 从 DOM 获取余额: {balance} 元")
         return balance, enhanced_balance
 
+    def _usage_fp(self, info: dict) -> tuple:
+        """年/最近日/月用电合一起，用来判断切户后是不是还在用上一户的数。"""
+        daily = info.get("daily") or []
+        latest = max(daily, key=lambda r: r.get("date") or "") if daily else {}
+        months = info.get("months") or []
+        last_month = months[-1] if months else {}
+        return (
+            info.get("yearly_usage"),
+            info.get("yearly_charge"),
+            latest.get("date"),
+            latest.get("total_usage"),
+            len(daily),
+            last_month.get("total_usage") if isinstance(last_month, dict) else None,
+        )
+
+    def _usage_unusable(self, info: dict) -> bool:
+        """下拉已切走但 powerData 仍是上一户。electric.consNo 可能滞后，不能单凭它否掉已变的年用电。"""
+        if not info:
+            return True
+        fp = self._usage_fp(info)
+        if self._last_usage_fp and fp == self._last_usage_fp and fp[0] is not None:
+            return True
+        if self._last_usage_fp and fp[0] is None and not (info.get("daily") or []):
+            return True
+        if info.get("user_mismatch") and (not self._last_usage_fp or fp[0] is None):
+            return True
+        return False
+
+    def _reload_usage_tab(self, driver) -> None:
+        """点月度 tab，逼网站按当前下拉户号重查用电。"""
+        driver.implicitly_wait(0)
+        try:
+            tabs = driver.find_elements(
+                By.XPATH, "//div[@class='el-tabs__nav is-top']/div[@id='tab-first']"
+            )
+            if tabs:
+                driver.execute_script("arguments[0].click();", tabs[0])
+        except Exception:
+            logging.debug("点月度 tab 失败，继续等现有 Vue")
+        finally:
+            driver.implicitly_wait(self.DRIVER_IMPLICITY_WAIT_TIME)
+        time.sleep(max(2, min(self._step_wait * 2, 8)))
+
+    def _load_usage_page_vue(self, driver, user_id: str, fetch_days: int) -> tuple[list, dict]:
+        """读用电页 Vue；发现上一户残留则点 tab 重查，仍不对就清空用电字段。"""
+        components = vue_state.selected_vue_data(driver)
+        usage_info = vue_state.normalize_usage(
+            components, fetch_days=fetch_days, expected_user_id=user_id
+        )
+        if not self._usage_unusable(usage_info):
+            return components, usage_info
+
+        logging.warning(
+            "[%s] 用电 Vue 仍属户号 %s（期望 %s），点月度 tab 重查",
+            user_id,
+            usage_info.get("user_id") or "未知",
+            user_id,
+        )
+        self._reload_usage_tab(driver)
+        deadline = time.monotonic() + max(12, self._step_wait * 2)
+        usage_info = {}
+        while time.monotonic() < deadline:
+            components = vue_state.selected_vue_data(driver)
+            usage_info = vue_state.normalize_usage(
+                components, fetch_days=fetch_days, expected_user_id=user_id
+            )
+            if not self._usage_unusable(usage_info) and (
+                usage_info.get("yearly_usage") is not None or usage_info.get("daily")
+            ):
+                return components, usage_info
+            time.sleep(0.5)
+        logging.warning(f"[{user_id}] 重查后用电 Vue 仍不可用，放弃本页 Vue 用电")
+        usage_info = vue_state.normalize_usage([], fetch_days=fetch_days, expected_user_id=user_id)
+        return components, usage_info
+
     def _get_all_data(self, driver, user_id, userid_index):
         """假定已在用电量页且户号已切换；一次 Vue 扫描尽量取齐余额/年/月/日/账单。"""
         fetch_days = int(os.getenv("DAILY_FETCH_DAYS", 30))
@@ -1825,8 +1903,7 @@ class DataFetcher:
 
         logging.info(f"[{user_id}] 正在从用电量页 Vue 提取数据...")
         try:
-            components = vue_state.selected_vue_data(driver)
-            usage_info = vue_state.normalize_usage(components, fetch_days=fetch_days)
+            components, usage_info = self._load_usage_page_vue(driver, user_id, fetch_days)
             tou_data = {k: v for k, v in usage_info.items() if k != "daily"}
             vue_daily_records = list(usage_info.get("daily") or [])
             tou_data["daily"] = list(vue_daily_records)
@@ -1920,6 +1997,28 @@ class DataFetcher:
                 logging.info(f"[{user_id}] 阶梯后需回用电页补 DOM/日用电/交费")
                 self._goto(driver, ELECTRIC_USAGE_URL, menu_hint="电量电费")
                 self._switch_to_user(driver, user_id, userid_index)
+                if not vue_year_ok or not vue_month_ok or not vue_daily_ok:
+                    logging.info(f"[{user_id}] 阶梯后重新提取用电 Vue")
+                    try:
+                        _comps, usage_info = self._load_usage_page_vue(driver, user_id, fetch_days)
+                        components = _comps or components
+                        vue_yearly_usage = usage_info.get("yearly_usage")
+                        vue_yearly_charge = usage_info.get("yearly_charge")
+                        months_info = usage_info.get("months") or []
+                        if months_info:
+                            vue_months = [m.get("month", "") for m in months_info]
+                            vue_month_usages = [m.get("total_usage") for m in months_info]
+                            vue_month_charges = [m.get("total_charge") for m in months_info]
+                        vue_daily_records = list(usage_info.get("daily") or [])
+                        if vue_daily_records:
+                            latest = max(vue_daily_records, key=lambda r: r.get("date") or "")
+                            vue_daily_date = latest.get("date")
+                            vue_daily_usage = latest.get("total_usage")
+                        vue_year_ok = vue_yearly_usage is not None and vue_yearly_charge is not None
+                        vue_month_ok = vue_months is not None
+                        vue_daily_ok = self._vue_daily_enough(vue_daily_records, fetch_days)
+                    except Exception as e:
+                        logging.warning(f"[{user_id}] 阶梯后重新提取用电 Vue 失败: {e}")
             else:
                 logging.info(f"[{user_id}] 阶梯后 Vue 已齐，跳过回用电页")
 
@@ -1927,12 +2026,15 @@ class DataFetcher:
         yearly_usage, yearly_charge = vue_yearly_usage, vue_yearly_charge
         if yearly_usage is None or yearly_charge is None:
             if need_electric_again or not need_step:
-                logging.info(f"[{user_id}] Vue 年度不全，改用 DOM 获取年度用电数据...")
-                dom_yearly_usage, dom_yearly_charge = self._get_yearly_data(driver)
-                if yearly_usage is None:
-                    yearly_usage = dom_yearly_usage
-                if yearly_charge is None:
-                    yearly_charge = dom_yearly_charge
+                if self._last_usage_fp:
+                    logging.warning(f"[{user_id}] Vue 年度不可用，跳过 DOM 以免沿用上一户")
+                else:
+                    logging.info(f"[{user_id}] Vue 年度不全，改用 DOM 获取年度用电数据...")
+                    dom_yearly_usage, dom_yearly_charge = self._get_yearly_data(driver)
+                    if yearly_usage is None:
+                        yearly_usage = dom_yearly_usage
+                    if yearly_charge is None:
+                        yearly_charge = dom_yearly_charge
             else:
                 logging.warning(f"[{user_id}] Vue 年度不全且未回用电页，保留空值")
         else:
@@ -1949,8 +2051,11 @@ class DataFetcher:
         month, month_usage, month_charge = vue_months, vue_month_usages, vue_month_charges
         if month is None:
             if need_electric_again or not need_step:
-                logging.info(f"[{user_id}] Vue 月度为空，改用 DOM 获取月度用电数据...")
-                month, month_usage, month_charge = self._get_month_usage(driver)
+                if self._last_usage_fp:
+                    logging.warning(f"[{user_id}] Vue 月度不可用，跳过 DOM 以免沿用上一户")
+                else:
+                    logging.info(f"[{user_id}] Vue 月度为空，改用 DOM 获取月度用电数据...")
+                    month, month_usage, month_charge = self._get_month_usage(driver)
             else:
                 logging.warning(f"[{user_id}] Vue 月度为空且未回用电页，保留空值")
         else:
@@ -1964,8 +2069,11 @@ class DataFetcher:
         last_daily_date, last_daily_usage = vue_daily_date, vue_daily_usage
         if last_daily_date is None and last_daily_usage is None:
             if need_electric_again or not need_step:
-                logging.info(f"[{user_id}] Vue 无最近一日，改用 DOM...")
-                last_daily_date, last_daily_usage = self._get_yesterday_usage(driver, user_id)
+                if self._last_usage_fp:
+                    logging.warning(f"[{user_id}] Vue 无最近一日，跳过 DOM 以免沿用上一户")
+                else:
+                    logging.info(f"[{user_id}] Vue 无最近一日，改用 DOM...")
+                    last_daily_date, last_daily_usage = self._get_yesterday_usage(driver, user_id)
             else:
                 logging.warning(f"[{user_id}] Vue 无最近一日且未回用电页")
         elif last_daily_date is not None:
@@ -2008,6 +2116,21 @@ class DataFetcher:
             else:
                 date_list, usage_list = [], []
 
+            if yearly_usage is None:
+                try:
+                    _c, recovered = self._load_usage_page_vue(driver, user_id, fetch_days)
+                    if recovered.get("yearly_usage") is not None:
+                        yearly_usage = recovered.get("yearly_usage")
+                        yearly_charge = recovered.get("yearly_charge")
+                        if not month:
+                            months_info = recovered.get("months") or []
+                            if months_info:
+                                month = [m.get("month", "") for m in months_info]
+                                month_usage = [m.get("total_usage") for m in months_info]
+                                month_charge = [m.get("total_charge") for m in months_info]
+                except Exception:
+                    pass
+
             payment_records = None
             if fetch_payment:
                 payment_records = self._get_payment_records(driver, user_id, userid_index)
@@ -2027,6 +2150,20 @@ class DataFetcher:
             logging.info(f"[{user_id}] 未配置数据库, 跳过数据存储")
 
         last_month_period = month[-1] if month else None
+        fp_daily = vue_daily_records
+        if tou_data and tou_data.get("daily"):
+            fp_daily = tou_data["daily"]
+        if yearly_usage is not None or fp_daily:
+            self._last_usage_fp = self._usage_fp({
+                "yearly_usage": yearly_usage,
+                "yearly_charge": yearly_charge,
+                "daily": fp_daily,
+                "months": (
+                    [{"total_usage": u} for u in month_usage]
+                    if isinstance(month_usage, list)
+                    else []
+                ),
+            })
         if month_charge:
             month_charge = month_charge[-1]
         else:
@@ -2523,11 +2660,20 @@ class DataFetcher:
         with_tou = sum(1 for r in positive if self._daily_has_tou(r))
         return with_tou >= max(1, len(positive) // 2)
 
-    def _read_vue_daily_map(self, driver, fetch_days: int) -> dict:
-        """从当前页 Vue 读日用电 map。"""
+    def _read_vue_daily_map(self, driver, fetch_days: int, user_id: str = "") -> dict:
+        """从当前页 Vue 读日用电 map。上一户残留直接丢掉。"""
         records_by_date = {}
         components = vue_state.selected_vue_data(driver)
-        usage_info = vue_state.normalize_usage(components, fetch_days=fetch_days)
+        usage_info = vue_state.normalize_usage(
+            components, fetch_days=fetch_days, expected_user_id=user_id
+        )
+        if self._usage_unusable(usage_info):
+            logging.warning(
+                "[%s] Vue 日用电仍属户号 %s，忽略本次刷新",
+                user_id,
+                usage_info.get("user_id") or "未知",
+            )
+            return {}
         for row in usage_info.get("daily", []):
             if row.get("date"):
                 records_by_date[row["date"]] = dict(row)
@@ -2570,8 +2716,16 @@ class DataFetcher:
                         time.sleep(max(1, min(self._step_wait, 3)))
 
                     try:
-                        refreshed = self._read_vue_daily_map(driver, fetch_days)
-                        records_by_date.update(refreshed)
+                        refreshed = self._read_vue_daily_map(driver, fetch_days, user_id)
+                        if not refreshed:
+                            deadline = time.monotonic() + max(8, self._step_wait)
+                            while time.monotonic() < deadline:
+                                time.sleep(0.5)
+                                refreshed = self._read_vue_daily_map(driver, fetch_days, user_id)
+                                if refreshed:
+                                    break
+                        if refreshed:
+                            records_by_date.update(refreshed)
                         logging.info(f"[{user_id}] [Vue刷新] 日用电 {len(records_by_date)} 天")
                     except Exception as e:
                         logging.warning(f"[{user_id}] Vue 刷新日用电失败: {e}")
@@ -2613,14 +2767,17 @@ class DataFetcher:
                 )
 
             if not records_by_date:
-                date, usages = self._extract_daily_table_data(driver)
-                for i in range(len(date)):
-                    records_by_date[date[i]] = {
-                        "date": date[i],
-                        "total_usage": float(usages[i]) if usages[i] else 0.0,
-                        "valley_usage": 0.0, "flat_usage": 0.0,
-                        "peak_usage": 0.0, "tip_usage": 0.0,
-                    }
+                if self._last_usage_fp:
+                    logging.warning(f"[{user_id}] Vue 日用电不可用，跳过 DOM 表以免沿用上一户")
+                else:
+                    date, usages = self._extract_daily_table_data(driver)
+                    for i in range(len(date)):
+                        records_by_date[date[i]] = {
+                            "date": date[i],
+                            "total_usage": float(usages[i]) if usages[i] else 0.0,
+                            "valley_usage": 0.0, "flat_usage": 0.0,
+                            "peak_usage": 0.0, "tip_usage": 0.0,
+                        }
 
             daily_records = sorted(
                 records_by_date.values(), key=lambda x: x.get("date", ""), reverse=True
