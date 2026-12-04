@@ -121,12 +121,12 @@ def main():
     else:
         logging.info(f"定时任务已注册，每天 {parsed_time.strftime('%H:%M')} 执行一次")
 
-    # 定时从缓存重推 HA 数据，防止 HA 重启后传感器丢失（默认 10 分钟，0=禁用）
+    # 定时缓存重推默认关：MQTT retain / REST 抓取后已够用；需要时再设分钟数
     if updator:
         try:
-            republish_interval = int(os.getenv("REPUBLISH_INTERVAL_MINUTES", "10").strip() or "10")
+            republish_interval = int(os.getenv("REPUBLISH_INTERVAL_MINUTES", "0").strip() or "0")
         except ValueError:
-            republish_interval = 10
+            republish_interval = 0
         if republish_interval > 0:
             schedule.every(republish_interval).minutes.do(updator.republish)
             logging.info("缓存重推已启用，每 %s 分钟一次（REPUBLISH_INTERVAL_MINUTES）", republish_interval)

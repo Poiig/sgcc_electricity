@@ -6,6 +6,9 @@
 - **切户后用电张冠李戴**：下拉已切到下一户时，`powerData` / 近30天日序列常仍是上一户；余额已按户号丢弃，用电没有。现按用电组件户号 + 上一户指纹丢弃残留，并点月度 tab 重查
 - **入库不全覆盖**：日/月/年冲突更新不再「新值>0 才改」；本次拉到的 0 会盖掉旧数，没拉到的字段（如月报不分时）仍保留
 
+### 变更
+- **缓存定时重推默认关**：`REPUBLISH_INTERVAL_MINUTES` / Add-on `republish_interval_minutes` 默认 `0`；MQTT retain 已够，启动仍推一次缓存
+
 ## 2026-12-03
 
 ### 修复
@@ -72,7 +75,7 @@
 ### 新增
 - **`USER_NAMES` 户号自定义名称**：多户号可配置显示名（通知 / Web / DB / HA）；名称含「住宅」可启用阶梯用电抓取（网站户名不含「住宅」时的绕过方式）
 - Web 控制台修改 `.env` 后热更新 `USER_NAMES`（移除配置的户号会清掉自定义名，下次抓取再从网站补）
-- **`REPUBLISH_INTERVAL_MINUTES`**：缓存重推 HA 间隔可配置（默认 10 分钟，`0` 禁用）；重推时 INFO 只报「缓存重推成功」，传感器数值明细需 `LOG_LEVEL=DEBUG`
+- **`REPUBLISH_INTERVAL_MINUTES`**：缓存重推 HA 间隔可配置（现默认 `0` 禁用；需定时时再设分钟数）；重推时 INFO 只报「缓存重推成功」，传感器数值明细需 `LOG_LEVEL=DEBUG`
 - **抓取健康检测**：每日成败写入 `fetch_health.json`；连续失败达到 `FETCH_FAIL_ALERT_DAYS`（默认 2）时推送企微告警（含近期失败原因）；`FETCH_HEALTH_CHECK_TIME` 日终巡检兜底
 
 ### 修复

@@ -60,7 +60,7 @@ export MQTT_TOPIC_PREFIX="$(json_get mqtt_topic_prefix homeassistant)"
 export MQTT_DEVICE_ID="$(json_get mqtt_device_id ha_sgcc_electricity)"
 export MQTT_DEVICE_NAME="$(json_get mqtt_device_name "国家电网电费数据")"
 export JOB_START_TIME="$(json_get job_start_time 07:00)"
-export REPUBLISH_INTERVAL_MINUTES="$(json_get republish_interval_minutes 10)"
+export REPUBLISH_INTERVAL_MINUTES="$(json_get republish_interval_minutes 0)"
 export RUN_ON_STARTUP="$(json_get run_on_startup false)"
 export WEB_DASHBOARD="$(json_get web_dashboard true)"
 # 必须与 config.yaml ingress_port 一致；改端口会导致侧栏「应用尚未准备就绪」

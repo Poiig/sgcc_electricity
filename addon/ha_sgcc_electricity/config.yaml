@@ -1,6 +1,6 @@
 name: "国家电网电费数据获取"
 description: "将国家电网 95598 电费、用电量、分时电量数据同步到 Home Assistant（支持 REST API 和 MQTT Discovery）"
-version: "2.2.13"
+version: "2.2.14"
 slug: "ha_sgcc_electricity"
 url: "https://github.com/Poiig/sgcc_electricity"
 arch:
@@ -47,7 +47,7 @@ options:
   mqtt_device_id: "ha_sgcc_electricity"
   mqtt_device_name: "国家电网电费数据"
   job_start_time: "07:00"
-  republish_interval_minutes: 10
+  republish_interval_minutes: 0
   run_on_startup: false
   web_dashboard: true
   captcha_solver: "local"
