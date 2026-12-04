@@ -282,64 +282,81 @@ class SqliteDB(DB):
 
     def insert_daily_data(self, data: dict) -> bool:
         date = str(data["date"]).strip()
+        total = _pulled_float(data, "total_usage")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
+        t = self.DAILY_TABLE
         return self._execute(
-            f"""INSERT INTO {self.DAILY_TABLE} (user_id, user_name, date, total_usage, valley_usage, flat_usage, peak_usage, tip_usage)
+            f"""INSERT INTO {t} (user_id, user_name, date, total_usage, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, date) DO UPDATE SET
-                    user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE {self.DAILY_TABLE}.user_name END,
-                    total_usage = excluded.total_usage,
-                    valley_usage = CASE WHEN excluded.valley_usage > 0 THEN excluded.valley_usage ELSE {self.DAILY_TABLE}.valley_usage END,
-                    flat_usage = CASE WHEN excluded.flat_usage > 0 THEN excluded.flat_usage ELSE {self.DAILY_TABLE}.flat_usage END,
-                    peak_usage = CASE WHEN excluded.peak_usage > 0 THEN excluded.peak_usage ELSE {self.DAILY_TABLE}.peak_usage END,
-                    tip_usage = CASE WHEN excluded.tip_usage > 0 THEN excluded.tip_usage ELSE {self.DAILY_TABLE}.tip_usage END,
+                    user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE {t}.user_name END,
+                    total_usage = COALESCE(?, {t}.total_usage),
+                    valley_usage = COALESCE(?, {t}.valley_usage),
+                    flat_usage = COALESCE(?, {t}.flat_usage),
+                    peak_usage = COALESCE(?, {t}.peak_usage),
+                    tip_usage = COALESCE(?, {t}.tip_usage),
                     updated_at = CURRENT_TIMESTAMP""",
             (self.user_id, data.get("user_name", ""),
              date,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("valley_usage"), 0.0),
-             _sf(data.get("flat_usage"), 0.0), _sf(data.get("peak_usage"), 0.0),
-             _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, valley, flat, peak, tip),
         )
 
     def insert_monthly_data(self, data: dict) -> bool:
         month = str(data["month"]).strip()
+        total = _pulled_float(data, "total_usage")
+        charge = _pulled_float(data, "total_charge")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
+        t = self.MONTHLY_TABLE
         return self._execute(
-            f"""INSERT INTO {self.MONTHLY_TABLE} (user_id, user_name, month, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
+            f"""INSERT INTO {t} (user_id, user_name, month, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, month) DO UPDATE SET
-                    user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE {self.MONTHLY_TABLE}.user_name END,
-                    total_usage = CASE WHEN excluded.total_usage > 0 THEN excluded.total_usage ELSE {self.MONTHLY_TABLE}.total_usage END,
-                    total_charge = CASE WHEN excluded.total_charge > 0 THEN excluded.total_charge ELSE {self.MONTHLY_TABLE}.total_charge END,
-                    valley_usage = CASE WHEN excluded.valley_usage > 0 THEN excluded.valley_usage ELSE {self.MONTHLY_TABLE}.valley_usage END,
-                    flat_usage = CASE WHEN excluded.flat_usage > 0 THEN excluded.flat_usage ELSE {self.MONTHLY_TABLE}.flat_usage END,
-                    peak_usage = CASE WHEN excluded.peak_usage > 0 THEN excluded.peak_usage ELSE {self.MONTHLY_TABLE}.peak_usage END,
-                    tip_usage = CASE WHEN excluded.tip_usage > 0 THEN excluded.tip_usage ELSE {self.MONTHLY_TABLE}.tip_usage END,
+                    user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE {t}.user_name END,
+                    total_usage = COALESCE(?, {t}.total_usage),
+                    total_charge = COALESCE(?, {t}.total_charge),
+                    valley_usage = COALESCE(?, {t}.valley_usage),
+                    flat_usage = COALESCE(?, {t}.flat_usage),
+                    peak_usage = COALESCE(?, {t}.peak_usage),
+                    tip_usage = COALESCE(?, {t}.tip_usage),
                     updated_at = CURRENT_TIMESTAMP""",
             (self.user_id, data.get("user_name", ""),
              month,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("total_charge")),
-             _sf(data.get("valley_usage"), 0.0), _sf(data.get("flat_usage"), 0.0),
-             _sf(data.get("peak_usage"), 0.0), _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), charge, _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, charge, valley, flat, peak, tip),
         )
 
     def insert_yearly_data(self, data: dict) -> bool:
         year = str(data["year"]).strip()
+        total = _pulled_float(data, "total_usage")
+        charge = _pulled_float(data, "total_charge")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
+        t = self.YEARLY_TABLE
         return self._execute(
-            f"""INSERT INTO {self.YEARLY_TABLE} (user_id, user_name, year, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
+            f"""INSERT INTO {t} (user_id, user_name, year, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, year) DO UPDATE SET
-                    user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE {self.YEARLY_TABLE}.user_name END,
-                    total_usage = CASE WHEN excluded.total_usage > 0 THEN excluded.total_usage ELSE {self.YEARLY_TABLE}.total_usage END,
-                    total_charge = CASE WHEN excluded.total_charge > 0 THEN excluded.total_charge ELSE {self.YEARLY_TABLE}.total_charge END,
-                    valley_usage = CASE WHEN excluded.valley_usage > 0 THEN excluded.valley_usage ELSE {self.YEARLY_TABLE}.valley_usage END,
-                    flat_usage = CASE WHEN excluded.flat_usage > 0 THEN excluded.flat_usage ELSE {self.YEARLY_TABLE}.flat_usage END,
-                    peak_usage = CASE WHEN excluded.peak_usage > 0 THEN excluded.peak_usage ELSE {self.YEARLY_TABLE}.peak_usage END,
-                    tip_usage = CASE WHEN excluded.tip_usage > 0 THEN excluded.tip_usage ELSE {self.YEARLY_TABLE}.tip_usage END,
+                    user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE {t}.user_name END,
+                    total_usage = COALESCE(?, {t}.total_usage),
+                    total_charge = COALESCE(?, {t}.total_charge),
+                    valley_usage = COALESCE(?, {t}.valley_usage),
+                    flat_usage = COALESCE(?, {t}.flat_usage),
+                    peak_usage = COALESCE(?, {t}.peak_usage),
+                    tip_usage = COALESCE(?, {t}.tip_usage),
                     updated_at = CURRENT_TIMESTAMP""",
             (self.user_id, data.get("user_name", ""),
              year,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("total_charge")),
-             _sf(data.get("valley_usage"), 0.0), _sf(data.get("flat_usage"), 0.0),
-             _sf(data.get("peak_usage"), 0.0), _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), charge, _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, charge, valley, flat, peak, tip),
         )
 
     def insert_balance_log(self, data: dict) -> bool:
@@ -662,61 +679,75 @@ class MysqlDB(DB):
 
     def insert_daily_data(self, data: dict) -> bool:
         date = str(data["date"]).strip()
+        total = _pulled_float(data, "total_usage")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
         return self._execute(
             f"""INSERT INTO `{self.DAILY_TABLE}` (user_id, user_name, date, total_usage, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
                     user_name=CASE WHEN VALUES(user_name)!='' THEN VALUES(user_name) ELSE user_name END,
-                    total_usage=VALUES(total_usage),
-                    valley_usage=CASE WHEN VALUES(valley_usage)>0 THEN VALUES(valley_usage) ELSE valley_usage END,
-                    flat_usage=CASE WHEN VALUES(flat_usage)>0 THEN VALUES(flat_usage) ELSE flat_usage END,
-                    peak_usage=CASE WHEN VALUES(peak_usage)>0 THEN VALUES(peak_usage) ELSE peak_usage END,
-                    tip_usage=CASE WHEN VALUES(tip_usage)>0 THEN VALUES(tip_usage) ELSE tip_usage END""",
+                    total_usage=COALESCE(%s, total_usage),
+                    valley_usage=COALESCE(%s, valley_usage),
+                    flat_usage=COALESCE(%s, flat_usage),
+                    peak_usage=COALESCE(%s, peak_usage),
+                    tip_usage=COALESCE(%s, tip_usage)""",
             (self.user_id, data.get("user_name", ""),
              date,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("valley_usage"), 0.0),
-             _sf(data.get("flat_usage"), 0.0), _sf(data.get("peak_usage"), 0.0),
-             _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, valley, flat, peak, tip),
         )
 
     def insert_monthly_data(self, data: dict) -> bool:
         month = str(data["month"]).strip()
+        total = _pulled_float(data, "total_usage")
+        charge = _pulled_float(data, "total_charge")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
         return self._execute(
             f"""INSERT INTO `{self.MONTHLY_TABLE}` (user_id, user_name, month, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
                     user_name=CASE WHEN VALUES(user_name)!='' THEN VALUES(user_name) ELSE user_name END,
-                    total_usage=CASE WHEN VALUES(total_usage)>0 THEN VALUES(total_usage) ELSE total_usage END,
-                    total_charge=CASE WHEN VALUES(total_charge)>0 THEN VALUES(total_charge) ELSE total_charge END,
-                    valley_usage=CASE WHEN VALUES(valley_usage)>0 THEN VALUES(valley_usage) ELSE valley_usage END,
-                    flat_usage=CASE WHEN VALUES(flat_usage)>0 THEN VALUES(flat_usage) ELSE flat_usage END,
-                    peak_usage=CASE WHEN VALUES(peak_usage)>0 THEN VALUES(peak_usage) ELSE peak_usage END,
-                    tip_usage=CASE WHEN VALUES(tip_usage)>0 THEN VALUES(tip_usage) ELSE tip_usage END""",
+                    total_usage=COALESCE(%s, total_usage),
+                    total_charge=COALESCE(%s, total_charge),
+                    valley_usage=COALESCE(%s, valley_usage),
+                    flat_usage=COALESCE(%s, flat_usage),
+                    peak_usage=COALESCE(%s, peak_usage),
+                    tip_usage=COALESCE(%s, tip_usage)""",
             (self.user_id, data.get("user_name", ""),
              month,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("total_charge")),
-             _sf(data.get("valley_usage"), 0.0), _sf(data.get("flat_usage"), 0.0),
-             _sf(data.get("peak_usage"), 0.0), _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), charge, _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, charge, valley, flat, peak, tip),
         )
 
     def insert_yearly_data(self, data: dict) -> bool:
         year = str(data["year"]).strip()
+        total = _pulled_float(data, "total_usage")
+        charge = _pulled_float(data, "total_charge")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
         return self._execute(
             f"""INSERT INTO `{self.YEARLY_TABLE}` (user_id, user_name, year, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
                     user_name=CASE WHEN VALUES(user_name)!='' THEN VALUES(user_name) ELSE user_name END,
-                    total_usage=CASE WHEN VALUES(total_usage)>0 THEN VALUES(total_usage) ELSE total_usage END,
-                    total_charge=CASE WHEN VALUES(total_charge)>0 THEN VALUES(total_charge) ELSE total_charge END,
-                    valley_usage=CASE WHEN VALUES(valley_usage)>0 THEN VALUES(valley_usage) ELSE valley_usage END,
-                    flat_usage=CASE WHEN VALUES(flat_usage)>0 THEN VALUES(flat_usage) ELSE flat_usage END,
-                    peak_usage=CASE WHEN VALUES(peak_usage)>0 THEN VALUES(peak_usage) ELSE peak_usage END,
-                    tip_usage=CASE WHEN VALUES(tip_usage)>0 THEN VALUES(tip_usage) ELSE tip_usage END""",
+                    total_usage=COALESCE(%s, total_usage),
+                    total_charge=COALESCE(%s, total_charge),
+                    valley_usage=COALESCE(%s, valley_usage),
+                    flat_usage=COALESCE(%s, flat_usage),
+                    peak_usage=COALESCE(%s, peak_usage),
+                    tip_usage=COALESCE(%s, tip_usage)""",
             (self.user_id, data.get("user_name", ""),
              year,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("total_charge")),
-             _sf(data.get("valley_usage"), 0.0), _sf(data.get("flat_usage"), 0.0),
-             _sf(data.get("peak_usage"), 0.0), _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), charge, _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, charge, valley, flat, peak, tip),
         )
 
     def insert_balance_log(self, data: dict) -> bool:
@@ -1093,64 +1124,81 @@ class PostgresqlDB(DB):
 
     def insert_daily_data(self, data: dict) -> bool:
         date = str(data["date"]).strip()
+        total = _pulled_float(data, "total_usage")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
+        t = self.DAILY_TABLE
         return self._execute(
-            f"""INSERT INTO {self.DAILY_TABLE} (user_id, user_name, date, total_usage, valley_usage, flat_usage, peak_usage, tip_usage)
+            f"""INSERT INTO {t} (user_id, user_name, date, total_usage, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (user_id, date) DO UPDATE SET
-                    user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE {self.DAILY_TABLE}.user_name END,
-                    total_usage = EXCLUDED.total_usage,
-                    valley_usage = CASE WHEN EXCLUDED.valley_usage > 0 THEN EXCLUDED.valley_usage ELSE {self.DAILY_TABLE}.valley_usage END,
-                    flat_usage = CASE WHEN EXCLUDED.flat_usage > 0 THEN EXCLUDED.flat_usage ELSE {self.DAILY_TABLE}.flat_usage END,
-                    peak_usage = CASE WHEN EXCLUDED.peak_usage > 0 THEN EXCLUDED.peak_usage ELSE {self.DAILY_TABLE}.peak_usage END,
-                    tip_usage = CASE WHEN EXCLUDED.tip_usage > 0 THEN EXCLUDED.tip_usage ELSE {self.DAILY_TABLE}.tip_usage END,
+                    user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE {t}.user_name END,
+                    total_usage = COALESCE(%s, {t}.total_usage),
+                    valley_usage = COALESCE(%s, {t}.valley_usage),
+                    flat_usage = COALESCE(%s, {t}.flat_usage),
+                    peak_usage = COALESCE(%s, {t}.peak_usage),
+                    tip_usage = COALESCE(%s, {t}.tip_usage),
                     updated_at = CURRENT_TIMESTAMP""",
             (self.user_id, data.get("user_name", ""),
              date,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("valley_usage"), 0.0),
-             _sf(data.get("flat_usage"), 0.0), _sf(data.get("peak_usage"), 0.0),
-             _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, valley, flat, peak, tip),
         )
 
     def insert_monthly_data(self, data: dict) -> bool:
         month = str(data["month"]).strip()
+        total = _pulled_float(data, "total_usage")
+        charge = _pulled_float(data, "total_charge")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
+        t = self.MONTHLY_TABLE
         return self._execute(
-            f"""INSERT INTO {self.MONTHLY_TABLE} (user_id, user_name, month, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
+            f"""INSERT INTO {t} (user_id, user_name, month, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (user_id, month) DO UPDATE SET
-                    user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE {self.MONTHLY_TABLE}.user_name END,
-                    total_usage = CASE WHEN EXCLUDED.total_usage > 0 THEN EXCLUDED.total_usage ELSE {self.MONTHLY_TABLE}.total_usage END,
-                    total_charge = CASE WHEN EXCLUDED.total_charge > 0 THEN EXCLUDED.total_charge ELSE {self.MONTHLY_TABLE}.total_charge END,
-                    valley_usage = CASE WHEN EXCLUDED.valley_usage > 0 THEN EXCLUDED.valley_usage ELSE {self.MONTHLY_TABLE}.valley_usage END,
-                    flat_usage = CASE WHEN EXCLUDED.flat_usage > 0 THEN EXCLUDED.flat_usage ELSE {self.MONTHLY_TABLE}.flat_usage END,
-                    peak_usage = CASE WHEN EXCLUDED.peak_usage > 0 THEN EXCLUDED.peak_usage ELSE {self.MONTHLY_TABLE}.peak_usage END,
-                    tip_usage = CASE WHEN EXCLUDED.tip_usage > 0 THEN EXCLUDED.tip_usage ELSE {self.MONTHLY_TABLE}.tip_usage END,
+                    user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE {t}.user_name END,
+                    total_usage = COALESCE(%s, {t}.total_usage),
+                    total_charge = COALESCE(%s, {t}.total_charge),
+                    valley_usage = COALESCE(%s, {t}.valley_usage),
+                    flat_usage = COALESCE(%s, {t}.flat_usage),
+                    peak_usage = COALESCE(%s, {t}.peak_usage),
+                    tip_usage = COALESCE(%s, {t}.tip_usage),
                     updated_at = CURRENT_TIMESTAMP""",
             (self.user_id, data.get("user_name", ""),
              month,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("total_charge")),
-             _sf(data.get("valley_usage"), 0.0), _sf(data.get("flat_usage"), 0.0),
-             _sf(data.get("peak_usage"), 0.0), _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), charge, _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, charge, valley, flat, peak, tip),
         )
 
     def insert_yearly_data(self, data: dict) -> bool:
         year = str(data["year"]).strip()
+        total = _pulled_float(data, "total_usage")
+        charge = _pulled_float(data, "total_charge")
+        valley = _pulled_float(data, "valley_usage")
+        flat = _pulled_float(data, "flat_usage")
+        peak = _pulled_float(data, "peak_usage")
+        tip = _pulled_float(data, "tip_usage")
+        t = self.YEARLY_TABLE
         return self._execute(
-            f"""INSERT INTO {self.YEARLY_TABLE} (user_id, user_name, year, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
+            f"""INSERT INTO {t} (user_id, user_name, year, total_usage, total_charge, valley_usage, flat_usage, peak_usage, tip_usage)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (user_id, year) DO UPDATE SET
-                    user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE {self.YEARLY_TABLE}.user_name END,
-                    total_usage = CASE WHEN EXCLUDED.total_usage > 0 THEN EXCLUDED.total_usage ELSE {self.YEARLY_TABLE}.total_usage END,
-                    total_charge = CASE WHEN EXCLUDED.total_charge > 0 THEN EXCLUDED.total_charge ELSE {self.YEARLY_TABLE}.total_charge END,
-                    valley_usage = CASE WHEN EXCLUDED.valley_usage > 0 THEN EXCLUDED.valley_usage ELSE {self.YEARLY_TABLE}.valley_usage END,
-                    flat_usage = CASE WHEN EXCLUDED.flat_usage > 0 THEN EXCLUDED.flat_usage ELSE {self.YEARLY_TABLE}.flat_usage END,
-                    peak_usage = CASE WHEN EXCLUDED.peak_usage > 0 THEN EXCLUDED.peak_usage ELSE {self.YEARLY_TABLE}.peak_usage END,
-                    tip_usage = CASE WHEN EXCLUDED.tip_usage > 0 THEN EXCLUDED.tip_usage ELSE {self.YEARLY_TABLE}.tip_usage END,
+                    user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE {t}.user_name END,
+                    total_usage = COALESCE(%s, {t}.total_usage),
+                    total_charge = COALESCE(%s, {t}.total_charge),
+                    valley_usage = COALESCE(%s, {t}.valley_usage),
+                    flat_usage = COALESCE(%s, {t}.flat_usage),
+                    peak_usage = COALESCE(%s, {t}.peak_usage),
+                    tip_usage = COALESCE(%s, {t}.tip_usage),
                     updated_at = CURRENT_TIMESTAMP""",
             (self.user_id, data.get("user_name", ""),
              year,
-             _sf(data.get("total_usage"), 0.0), _sf(data.get("total_charge")),
-             _sf(data.get("valley_usage"), 0.0), _sf(data.get("flat_usage"), 0.0),
-             _sf(data.get("peak_usage"), 0.0), _sf(data.get("tip_usage"), 0.0)),
+             _nn0(total), charge, _nn0(valley), _nn0(flat), _nn0(peak), _nn0(tip),
+             total, charge, valley, flat, peak, tip),
         )
 
     def insert_balance_log(self, data: dict) -> bool:
@@ -1346,3 +1394,14 @@ def _sf(value: Any, default: Optional[float] = None) -> Optional[float]:
         return float(text)
     except (TypeError, ValueError):
         return default
+
+
+def _pulled_float(data: dict, key: str) -> Optional[float]:
+    """本次拉取没有的字段返回 None（冲突更新时留旧值）；拉到的 0 要覆盖。"""
+    if key not in data:
+        return None
+    return _sf(data.get(key))
+
+
+def _nn0(value: Optional[float]) -> float:
+    return 0.0 if value is None else value
