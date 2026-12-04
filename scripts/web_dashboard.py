@@ -281,6 +281,10 @@ def _register_routes(router: APIRouter) -> None:
 
     @router.get("/api/env", dependencies=[Depends(require_auth)])
     def api_env_get():
+        # Add-on 只读预览掩码密钥；可编辑模式返回明文便于改完保存
+        preview = read_env_file(mask_secrets=True)
+        if preview.get("readonly"):
+            return preview
         return read_env_file(mask_secrets=False)
 
     @router.put("/api/env", dependencies=[Depends(require_auth)])
@@ -288,7 +292,10 @@ def _register_routes(router: APIRouter) -> None:
         content = body.get("content")
         if content is None or not isinstance(content, str):
             raise HTTPException(status_code=400, detail="缺少 content 字段")
-        result = write_env_file(content)
+        try:
+            result = write_env_file(content)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         logging.info("Web 控制台已保存并重载 .env")
         return result
 

@@ -2230,14 +2230,14 @@
 
     <div id="panelEnv" class="panel" role="region" aria-label="环境配置">
       <div class="card">
-        <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>环境变量 (.env)</h2>
+        <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>环境配置</h2>
         <div class="env-meta" id="envMeta">加载中...</div>
         <textarea id="envEditor" class="env-editor" spellcheck="false"></textarea>
         <div class="env-actions">
           <button id="envReloadBtn">重新加载配置</button>
           <button id="envSaveBtn" class="primary">保存并应用</button>
         </div>
-        <p class="hint">保存后自动热重载。修改 JOB_START_TIME / WEB_DASHBOARD_PORT / WEB_DASHBOARD_PASSWORD 需重启容器。</p>
+        <p class="hint" id="envHint">保存后自动热重载。修改 JOB_START_TIME / WEB_DASHBOARD_PORT / WEB_DASHBOARD_PASSWORD 需重启容器。</p>
       </div>
     </div>
   </main>
@@ -3577,15 +3577,27 @@
     async function loadEnv() {
       try {
         const data = await api("/api/env");
-        $("envMeta").textContent = data.exists ? `文件: ${data.path} · 更新: ${data.updated_at || "—"}` : `文件不存在: ${data.path}`;
+        if (data.exists) {
+          $("envMeta").textContent = `文件: ${data.path} · 更新: ${data.updated_at || "—"}`;
+        } else if (data.content) {
+          $("envMeta").textContent = data.mode === "addon"
+            ? "Add-on 运行中配置（来自加载项配置页）"
+            : `运行中配置（尚未写入 ${data.path}）`;
+        } else {
+          $("envMeta").textContent = `文件不存在: ${data.path}`;
+        }
         $("envEditor").value = data.content || "";
+        $("envEditor").readOnly = !!data.readonly;
+        $("envSaveBtn").disabled = !!data.readonly;
+        $("envSaveBtn").style.display = data.readonly ? "none" : "";
+        if (data.hint) $("envHint").textContent = data.hint;
       } catch (e) { $("envMeta").textContent = "加载失败: " + e.message; }
     }
     $("envReloadBtn").addEventListener("click", async () => {
-      try { const r = await api("/api/env/reload", { method: "POST" }); toast(r.message || "已重载", "success"); } catch (e) { toast(e.message, "error"); }
+      try { const r = await api("/api/env/reload", { method: "POST" }); toast(r.message || "已重载", "success"); await loadEnv(); } catch (e) { toast(e.message, "error"); }
     });
     $("envSaveBtn").addEventListener("click", async () => {
-      if (!(await confirmBox("确定保存 .env 并热重载配置？", { okText: "保存并应用" }))) return;
+      if (!(await confirmBox("确定保存配置并热重载？", { okText: "保存并应用" }))) return;
       try { const r = await api("/api/env", { method: "PUT", body: JSON.stringify({ content: $("envEditor").value }) }); toast(r.message || "已保存", "success"); await loadEnv(); await loadStatus(); }
       catch (e) { toast(e.message, "error"); }
     });
