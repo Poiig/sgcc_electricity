@@ -91,6 +91,10 @@ class DB:
         """该户号库中最新一条缴费时间（pay_date），用于增量拉取。"""
         raise NotImplementedError
 
+    def count_daily_since(self, user_id: str, since_date: str) -> int:
+        """统计该户自 since_date（含）起的日用电条数，供就近增量判断。"""
+        raise NotImplementedError
+
     def query_month_tou_from_daily(self, user_id: str, month: str) -> Optional[dict]:
         """按自然月汇总 daily_usage 表中的谷/平/峰/尖电量。"""
         raise NotImplementedError
@@ -497,6 +501,21 @@ class SqliteDB(DB):
             logging.error("查询最新缴费时间失败: %s", exc)
             return None
 
+    def count_daily_since(self, user_id: str, since_date: str) -> int:
+        if self.connect is None:
+            return 0
+        try:
+            cur = self.connect.execute(
+                f"SELECT COUNT(*) FROM {self.DAILY_TABLE} "
+                "WHERE user_id=? AND date>=?",
+                (str(user_id).strip(), str(since_date).strip()[:10]),
+            )
+            row = cur.fetchone()
+            return int(row[0] or 0) if row else 0
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            logging.error("统计近几日用电条数失败: %s", exc)
+            return 0
+
     def delete_user_data(self, user_id: str) -> None:
         """手动清理指定户号数据（正常运行时不自动调用）"""
         for tbl in [self.DAILY_TABLE, self.MONTHLY_TABLE, self.YEARLY_TABLE,
@@ -898,6 +917,26 @@ class MysqlDB(DB):
             if cursor:
                 cursor.close()
 
+    def count_daily_since(self, user_id: str, since_date: str) -> int:
+        if self.connect is None or not self.connect.is_connected():
+            return 0
+        cursor = None
+        try:
+            cursor = self.connect.cursor()
+            cursor.execute(
+                f"SELECT COUNT(*) FROM `{self.DAILY_TABLE}` "
+                "WHERE user_id=%s AND date>=%s",
+                (str(user_id).strip(), str(since_date).strip()[:10]),
+            )
+            row = cursor.fetchone()
+            return int(row[0] or 0) if row else 0
+        except Exception as exc:
+            logging.error("统计近几日用电条数失败: %s", exc)
+            return 0
+        finally:
+            if cursor:
+                cursor.close()
+
     def delete_user_data(self, user_id: str) -> None:
         """手动清理指定户号数据（正常运行时不自动调用）"""
         for tbl in [self.DAILY_TABLE, self.MONTHLY_TABLE, self.YEARLY_TABLE,
@@ -1283,6 +1322,26 @@ class PostgresqlDB(DB):
         except Exception as exc:
             logging.error("查询最新缴费时间失败: %s", exc)
             return None
+        finally:
+            if cursor:
+                cursor.close()
+
+    def count_daily_since(self, user_id: str, since_date: str) -> int:
+        if self.connect is None or self.connect.closed:
+            return 0
+        cursor = None
+        try:
+            cursor = self.connect.cursor()
+            cursor.execute(
+                f"SELECT COUNT(*) FROM {self.DAILY_TABLE} "
+                "WHERE user_id=%s AND date>=%s",
+                (str(user_id).strip(), str(since_date).strip()[:10]),
+            )
+            row = cursor.fetchone()
+            return int(row[0] or 0) if row else 0
+        except Exception as exc:
+            logging.error("统计近几日用电条数失败: %s", exc)
+            return 0
         finally:
             if cursor:
                 cursor.close()

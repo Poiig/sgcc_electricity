@@ -30,6 +30,8 @@
 
 纯 README / docs / 注释：不要为发版单独升 Add-on 版本，除非用户要求。
 
+**就近小改不必升版本**：文档、AGENTS、注释、与当次主修复同捆的微调、不要求用户在 HA 点「更新」才能感知的优化——不要为顺手再抬一次 PATCH。需要 Supervisor 弹出升级提示的修复/功能才升 `version`；同一次待发布改动并进当前未发布版本与 CHANGELOG 即可。
+
 ## CI 何时发包
 
 `.github/workflows/docker-publish.yml` 用 **paths 白名单**，只有这些变动才推镜像：

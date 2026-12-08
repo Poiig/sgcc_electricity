@@ -7,7 +7,7 @@ import time
 
 import random
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 from selenium import webdriver
 from selenium.webdriver import ActionChains
 from selenium.webdriver.edge.service import Service as EdgeService
@@ -330,7 +330,9 @@ class DataFetcher:
         browser_window_size = os.getenv("BROWSER_WINDOW_SIZE", "1158,848")
         browser_language = os.getenv("BROWSER_LANGUAGE", "zh-HK,zh,en-US,en,zh-CN")
         browser_ua = os.getenv("BROWSER_USER_AGENT", "").strip()
-        browser_device_scale_factor = os.getenv("BROWSER_DEVICE_SCALE_FACTOR", "2")
+        # Docker headless 默认 1：scale=2 会把渲染像素翻倍，易触发 renderer OOM / tab crashed
+        scale_default = "1" if in_docker else "2"
+        browser_device_scale_factor = os.getenv("BROWSER_DEVICE_SCALE_FACTOR", scale_default)
         browser_language_primary = browser_language.split(",")[0].strip()
 
         if in_docker and not browser_ua:
@@ -357,6 +359,10 @@ class DataFetcher:
             chrome_options.add_argument(f"user-agent={browser_ua}")
         chrome_options.add_argument(f"--force-device-scale-factor={browser_device_scale_factor}")
         chrome_options.add_argument("--high-dpi-support=1")
+        if in_docker:
+            # 限制渲染进程占内存，降低 SPA 切页后 tab crashed
+            chrome_options.add_argument("--renderer-process-limit=2")
+            chrome_options.add_argument("--disable-extensions")
         chrome_options.add_experimental_option(
             "prefs",
             {
@@ -453,6 +459,51 @@ class DataFetcher:
                 proc.wait(timeout=5)
         except Exception:
             pass
+
+    @staticmethod
+    def _is_browser_dead(exc: BaseException) -> bool:
+        """判断是否为标签/会话已死，需重建 WebDriver 才能继续。"""
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "tab crashed",
+                "chrome not reachable",
+                "session deleted",
+                "invalid session id",
+                "disconnected",
+                "no such window",
+                "target window already closed",
+            )
+        )
+
+    def _recover_browser(self, driver):
+        """标签崩溃后重建浏览器并用已保存会话继续，避免本轮后续户号全挂。"""
+        logging.warning("检测到浏览器崩溃，重建 WebDriver 并恢复会话...")
+        self._release_driver(driver)
+        # profile 锁释放需要片刻，立刻起新实例会争用 user-data-dir
+        time.sleep(2)
+        new_driver = self._get_webdriver()
+        ErrorWatcher.instance().set_driver(new_driver)
+        user_ids = self._try_reuse_session(new_driver)
+        if not user_ids:
+            self._release_driver(new_driver)
+            raise RuntimeError("崩溃后会话恢复失败，需下次重新登录")
+        self._spa_fail_streak = 0
+        self._spa_disabled = False
+        self._last_usage_fp = None
+        logging.info("浏览器已重建，会话恢复成功")
+        return new_driver
+
+    def _ensure_browser_alive(self, driver):
+        """廉价探活；上一户吞掉 tab crashed 后，下一户开始前先重建。"""
+        try:
+            driver.execute_script("return 1")
+            return driver
+        except Exception as exc:
+            if not self._is_browser_dead(exc):
+                raise
+            return self._recover_browser(driver)
 
     def _try_reuse_session(self, driver) -> list:
         """尝试恢复会话并验证能拉到户号；成功返回户号列表，失败返回空列表。"""
@@ -1037,10 +1088,15 @@ class DataFetcher:
             fetch_results = []
             failed_users = []
             self._last_usage_fp = None
+            browser_recoveries = 0
+            max_browser_recoveries = 2
 
-            for userid_index, user_id in enumerate(active_users):
+            userid_index = 0
+            while userid_index < len(active_users):
+                user_id = active_users[userid_index]
                 logging.info(f"===== 开始处理第 {userid_index + 1}/{len(active_users)} 个用户: {user_id} =====")
                 try:
+                    driver = self._ensure_browser_alive(driver)
                     # 仅测交费记录：扫码登录后跳过余额/用电，只跑 paymentRecord
                     only_payment = os.getenv("FETCH_ONLY_PAYMENT", "").strip().lower() in (
                         "1", "true", "yes",
@@ -1052,6 +1108,7 @@ class DataFetcher:
                             if not self.db.connect_user_db(user_id):
                                 logging.error(f"[{user_id}] 数据库连接失败, 交费记录未写入")
                                 failed_users.append(user_id)
+                                userid_index += 1
                                 continue
                             try:
                                 user_name = self._user_name_map.get(user_id, "")
@@ -1062,6 +1119,7 @@ class DataFetcher:
                                 else:
                                     logging.warning(f"[{user_id}] 未取到交费记录")
                                     failed_users.append(user_id)
+                                    userid_index += 1
                                     continue
                             finally:
                                 self.db.close_connect()
@@ -1071,6 +1129,7 @@ class DataFetcher:
                             "payment_count": len(payment_rows or []),
                         })
                         time.sleep(self._step_wait)
+                        userid_index += 1
                         continue
 
                     # 用电量页可 Vue 取余额+年/月/日，少一次 userAcc 整页加载
@@ -1080,6 +1139,7 @@ class DataFetcher:
                     if not self._switch_to_user(driver, user_id, userid_index):
                         logging.warning(f"用户 [{user_id}] 在用电量页切换失败, 跳过")
                         failed_users.append(user_id)
+                        userid_index += 1
                         continue
 
                     current_userid = self._poll_current_userid(driver, timeout=max(5, self._step_wait // 2))
@@ -1088,6 +1148,7 @@ class DataFetcher:
                             f"用电量页户号仍为 {current_userid}, 期望 {user_id}, 跳过该用户"
                         )
                         failed_users.append(user_id)
+                        userid_index += 1
                         continue
                     logging.info(f"当前用户: {current_userid or user_id}, 开始获取用电数据...")
                     balance, last_daily_date, last_daily_usage, yearly_charge, yearly_usage, month_charge, month_usage, tou_data, enhanced_balance, step_data, last_month_period = self._get_all_data(driver, user_id, userid_index)
@@ -1116,12 +1177,27 @@ class DataFetcher:
                         "enhanced_balance": enhanced_balance,
                     })
                     time.sleep(self._step_wait)
+                    userid_index += 1
                 except Exception as e:
+                    if self._is_browser_dead(e) and browser_recoveries < max_browser_recoveries:
+                        try:
+                            driver = self._recover_browser(driver)
+                            browser_recoveries += 1
+                            logging.warning(
+                                "用户 %s 因浏览器崩溃将重试 (%s/%s)",
+                                user_id,
+                                browser_recoveries,
+                                max_browser_recoveries,
+                            )
+                            continue
+                        except Exception as rec_err:
+                            logging.error("浏览器重建失败: %s", rec_err)
                     logging.info(
                         f"用户 {user_id} 数据获取失败: {e}"
                         + (", 继续处理下一个用户" if userid_index + 1 < len(active_users) else "")
                     )
                     failed_users.append(user_id)
+                    userid_index += 1
                     continue
 
             logging.info("所有用户数据处理完成, 准备关闭浏览器")
@@ -1884,11 +1960,40 @@ class DataFetcher:
         usage_info = vue_state.normalize_usage([], fetch_days=fetch_days, expected_user_id=user_id)
         return components, usage_info
 
+    def _resolve_daily_fetch_days(self, user_id: str) -> int:
+        """决定拉几天日用电：库里已有近 7 天则只就近补，避免点近30天。"""
+        configured = int(os.getenv("DAILY_FETCH_DAYS", 30))
+        if configured not in (7, 30):
+            configured = 7
+        if configured == 7 or self.db is None:
+            return configured
+        # 含今天共 8 个自然日窗口；电网常缺当日，满 7 条即视为近周已齐
+        since = (datetime.now().date() - timedelta(days=7)).isoformat()
+        if not self.db.connect_user_db(user_id):
+            return configured
+        try:
+            n = self.db.count_daily_since(user_id, since)
+        finally:
+            self.db.close_connect()
+        if n >= 7:
+            logging.info(
+                "[%s] 库中自 %s 起已有 %s 条日用电，改用就近 7 天更新",
+                user_id,
+                since,
+                n,
+            )
+            return 7
+        logging.info(
+            "[%s] 库中近周日用电仅 %s 条，按配置拉取 %s 天",
+            user_id,
+            n,
+            configured,
+        )
+        return configured
+
     def _get_all_data(self, driver, user_id, userid_index):
         """假定已在用电量页且户号已切换；一次 Vue 扫描尽量取齐余额/年/月/日/账单。"""
-        fetch_days = int(os.getenv("DAILY_FETCH_DAYS", 30))
-        if fetch_days not in (7, 30):
-            fetch_days = 7
+        fetch_days = self._resolve_daily_fetch_days(user_id)
 
         user_name = self._user_name_map.get(user_id, "")
         balance = None
@@ -2101,7 +2206,7 @@ class DataFetcher:
                 )
             else:
                 daily_records = self._get_daily_usage_data(
-                    driver, user_id, seed_records=vue_daily_records
+                    driver, user_id, seed_records=vue_daily_records, fetch_days=fetch_days
                 )
             if daily_records:
                 if tou_data is None:
@@ -2679,11 +2784,14 @@ class DataFetcher:
                 records_by_date[row["date"]] = dict(row)
         return records_by_date
 
-    def _get_daily_usage_data(self, driver, user_id="", seed_records: list | None = None):
+    def _get_daily_usage_data(
+        self, driver, user_id="", seed_records: list | None = None, fetch_days: int | None = None
+    ):
         """获取每日用电量（含峰谷分时）。优先 Vue，不足才点日 tab / 近30天。"""
-        fetch_days = int(os.getenv("DAILY_FETCH_DAYS", 30))
         if fetch_days not in (7, 30):
-            fetch_days = 7
+            fetch_days = int(os.getenv("DAILY_FETCH_DAYS", 30))
+            if fetch_days not in (7, 30):
+                fetch_days = 7
 
         try:
             logging.info(f"[{user_id}] 正在获取每日用电量数据 (最近 {fetch_days} 天，Vue 优先)")
@@ -2696,8 +2804,15 @@ class DataFetcher:
                 logging.info(f"[{user_id}] [Vue种子] 已有 {len(records_by_date)} 天日用电")
 
             # 7 天：月度页 sevenEleList 通常已够，无需点日 tab
-            if fetch_days == 7 and self._vue_daily_enough(list(records_by_date.values()), fetch_days):
+            seed_enough_7 = self._vue_daily_enough(list(records_by_date.values()), 7)
+            if fetch_days == 7 and seed_enough_7:
                 logging.info(f"[{user_id}] Vue 7 天序列已够且含分时，跳过日 tab / DOM")
+            elif fetch_days == 30 and seed_enough_7 and "PYTHON_IN_DOCKER" in os.environ:
+                # shortcut: Docker 点「近30天」易渲崩；有 7 天分时先用种子
+                logging.info(
+                    f"[{user_id}] Docker 下 Vue 已有可用日用电({len(records_by_date)} 天)，"
+                    "跳过近30天以免渲染崩溃"
+                )
             else:
                 need_click = not self._vue_daily_enough(list(records_by_date.values()), fetch_days)
                 if need_click:
@@ -2729,6 +2844,8 @@ class DataFetcher:
                         logging.info(f"[{user_id}] [Vue刷新] 日用电 {len(records_by_date)} 天")
                     except Exception as e:
                         logging.warning(f"[{user_id}] Vue 刷新日用电失败: {e}")
+                        if self._is_browser_dead(e):
+                            raise
 
             # 仅补 Vue 缺分时的日期，不再对已齐的 7 天强行 DOM 展开
             dates_need_tou = {
